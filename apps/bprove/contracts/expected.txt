@@ -88,6 +88,59 @@ contracts/good.blood
   PROVED max3
   PROVED nth_or_last
   PROVED capped_then_shifted
+contracts/good2.blood
+  PROVED cold_next
+  PROVED lowest_byte
+  PROVED below
+  PROVED never_zero
+  PROVED typed_by_suffix
+  PROVED halved
+  PROVED next_wrapped
+  PROVED before_wrapped
+  PROVED doubled_wrapped
+  PROVED signed_next
+  PROVED signed_before
+  PROVED signed_doubled
+  PROVED negated
+  PROVED there_and_back
+  PROVED signed_there_and_back
+  PROVED elapsed
+  PROVED shift_any
+  PROVED still_divides
+  PROVED calls_wrapped
+  PROVED trap_is_default
+  PROVED wrapped_total
+  PROVED count_with_one
+  PROVED moved_number
+  PROVED emptied
+  PROVED hands_over
+  PROVED set_five
+  PROVED bump
+  PROVED relay
+  PROVED learns_the_exit
+  PROVED leaves_early
+  PROVED sort2
+  PROVED gap
+  PROVED advance
+  PROVED one_field_only
+  PROVED lends_in_a_loop
+  PROVED try_nine
+  PROVED nine_or_fail
+  PROVED second_of
+  PROVED beside_itself
+  PROVED grow
+  PROVED zeroed
+  PROVED fourth
+  PROVED row_item
+  PROVED table_place
+  PROVED counts
+  PROVED clear_first
+  PROVED field_length
+  PROVED div_rem
+  PROVED uses_the_pair
+  PROVED ordered
+  PROVED both_zero
+  PROVED first_changed
 contracts/holes.blood
   UNSUPPORTED idx
   PROVED len2
@@ -222,3 +275,65 @@ contracts/traps3.blood
   IF IT ENDS ping
   IF IT ENDS pong
   IF IT ENDS calls_forever
+contracts/traps4.blood
+  NO CHECKS says_true
+  NO CHECKS only_requires
+  BROKEN cold_edge
+  BROKEN past_byte
+  BROKEN lowest_negated
+  BROKEN zero_arm
+  BROKEN wrong_sign
+  BROKEN wrap_grows
+  BROKEN wrap_shrinks
+  BROKEN wrap_product
+  BROKEN wrap_signed_grows
+  BROKEN wrap_signed_shrinks
+  BROKEN wrap_signed_doubles
+  BROKEN wrap_negates
+  BROKEN wrap_div_zero
+  BROKEN wrap_div_min
+  BROKEN wrap_rem_min
+  NOT PROVED wrap_shift_clears
+  BROKEN wrap_in_ensures
+  NO CHECKS plain_next
+  BROKEN wrap_in_requires
+  CONDITIONAL wrap_calls_checked
+  NOT PROVED after_wrapped_call
+  PROVED wrap_free
+  BROKEN move_counted_before
+  BROKEN move_number_kept
+  PROVED grown
+  NOT PROVED move_grows_elsewhere
+  PROVED grown_number
+  NOT PROVED move_number_elsewhere
+  PROVED set_five
+  PROVED set_vaguely
+  PROVED five_or_fail
+  BROKEN mut_as_it_was
+  BROKEN mut_overflows
+  BROKEN mut_early
+  BROKEN mut_shadowed
+  NOT PROVED mut_remembered
+  NOT PROVED mut_guessed
+  NOT PROVED mut_undone
+  NOT PROVED mut_promised
+  NOT PROVED mut_in_loop
+  NOT PROVED mut_field_kept
+  NO CHECKS wants_one
+  PROVED raises
+  NOT PROVED mut_changed_by_argument
+  PROVED drains
+  NOT PROVED mut_list_drained
+  BROKEN mut_slice_end
+  BROKEN array_end
+  BROKEN array_outer
+  BROKEN array_too_short
+  NOT PROVED array_item_kept
+  PROVED clear_one
+  NOT PROVED array_lent_kept
+  BROKEN field_last
+  BROKEN pair_swapped
+  BROKEN pair_first_only
+  BROKEN pair_ordered
+  BROKEN pair_uncovered
+  BROKEN checked_next

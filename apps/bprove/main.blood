@@ -309,6 +309,9 @@ fn prove_file(mut c: Checker, path: str, mut tally: Tally) needs { std.sys.Fs, s
         } else if endless.contains(r.name) {
             let why = if !r.endless.is_empty() { r.endless.clone() } else { "it, or something it calls, may never return" }
             std.sys.Stdio.write_out("  IF IT ENDS   $head: ${r.goals} checks proved, but $why\n")?
+        } else if r.goals == 0 {
+            // Nothing had to hold, so there is nothing to call proved.
+            std.sys.Stdio.write_out("  NO CHECKS    $head\n")?
         } else {
             tally.proved += 1
             std.sys.Stdio.write_out("  PROVED       $head: ${r.goals} checks\n")?

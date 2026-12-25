@@ -1,0 +1,428 @@
+/// Every contract here is TRUE. Whatever bprove doesn't print PROVED for is a gap in the prover.
+namespace good2
+
+struct Short { by: u64 }
+
+// `@cold` and suffixed literals
+
+@cold
+fn cold_next(x: u64) -> u64
+    requires x < 7u64
+    ensures { r => r == x + 1u64 && r <= 7u64 }
+{
+    x + 1u64
+}
+
+fn lowest_byte() -> i8
+    ensures { r => r == -128i8 && r < -127 }
+{
+    -128i8
+}
+
+fn below(x: i32) -> i32
+    requires x >= -1_000i32
+    ensures { r => r >= -1001 }
+{
+    x - 1i32
+}
+
+fn never_zero(x: u8) -> u8
+    ensures { r => r >= 1u8 }
+{
+    match x {
+        0u8 => 1u8,
+        _ => x,
+    }
+}
+
+fn typed_by_suffix(q: bool) -> u8
+    ensures { r => r <= 200 }
+{
+    let x = 200u8
+    if q { x } else { 0u8 }
+}
+
+fn halved(x: f64, n: u64) -> u64
+    ensures { r => r == n }
+{
+    let y = x * 0.5f64 + 1f64
+    if y > x { n } else { n }
+}
+
+// `@overflow(wrap)`
+
+@overflow(wrap)
+fn next_wrapped(x: u8) -> u8
+    ensures { r => (x == 255 && r == 0) || (x < 255 && r == x + 1) }
+{
+    x + 1
+}
+
+@overflow(wrap)
+fn before_wrapped(x: u64) -> u64
+    ensures { r => (x == 0 && r == 18446744073709551615) || (x > 0 && r == x - 1) }
+{
+    x - 1
+}
+
+@overflow(wrap)
+fn doubled_wrapped(x: u8) -> u8
+    ensures { r => (x < 128 && r == x * 2) || (x >= 128 && r == (x - 128) * 2) }
+{
+    x * 2
+}
+
+@overflow(wrap)
+fn signed_next(x: i8) -> i8
+    ensures { r => (x == 127 && r == -128) || (x < 127 && r == x + 1) }
+{
+    x + 1
+}
+
+@overflow(wrap)
+fn signed_before(x: i32) -> i32
+    ensures { r => (x == -2147483648 && r == 2147483647) || (x > -2147483648 && r == x - 1) }
+{
+    x - 1
+}
+
+@overflow(wrap)
+fn signed_doubled(x: i8) -> i8
+    ensures { r => (x >= 64 || x < -64 || r == x + x) && (x != -128 || r == 0) && (x != 64 || r == -128) }
+{
+    x * 2
+}
+
+@overflow(wrap)
+fn negated(x: i16) -> i16
+    ensures { r => (x == -32768 && r == x) || (x > -32768 && r == -x) }
+{
+    -x
+}
+
+@overflow(wrap)
+fn there_and_back(x: u32, y: u32) -> u32
+    ensures { r => r == x }
+{
+    x + y - y
+}
+
+@overflow(wrap)
+fn signed_there_and_back(x: i64, y: i64) -> i64
+    ensures { r => r == x }
+{
+    x - y + y
+}
+
+/// The gap between two places on a clock that wraps around.
+@overflow(wrap)
+fn elapsed(from: u32, to: u32) -> u32
+    ensures { r => to < from || r == to - from }
+{
+    to - from
+}
+
+/// The count is taken modulo 8, so nothing traps and the result still never grows.
+@overflow(wrap)
+fn shift_any(x: u8, n: u8) -> u8
+    ensures { r => r <= x }
+{
+    x >> n
+}
+
+@overflow(wrap)
+fn still_divides(x: i8, y: i8) -> i8
+    requires y > 0
+    ensures { r => x != -128 || y != 1 || r == -128 }
+{
+    x / y
+}
+
+/// `next_wrapped` wraps by its own attribute, whoever calls it.
+fn calls_wrapped(x: u8) -> u8
+    ensures { r => x != 255 || r == 0 }
+{
+    next_wrapped(x)
+}
+
+@overflow(trap)
+fn trap_is_default(x: u8) -> u8
+    requires x < 255
+    ensures { r => r > x }
+{
+    x + 1
+}
+
+@overflow(wrap)
+fn wrapped_total(v: Vec<u8>) -> u8
+    ensures { r => v.len() > 0 || r == 0 }
+{
+    let s: u8 = 0
+    for x in v { s += x }
+    s
+}
+
+// `move` parameters
+
+/// `ensures` reads `v` as the body left it.
+fn count_with_one(move v: Vec<u64>) -> u64
+    ensures { r => r >= 1 && r == v.len() }
+{
+    v.push(1)
+    v.len()
+}
+
+fn moved_number(move n: u64) -> u64
+    requires n < 100
+    ensures { r => r == n && r >= 1 && r <= 100 }
+{
+    n += 1
+    n
+}
+
+fn emptied(move v: Vec<u8>) -> Vec<u8>
+    ensures { r => r.is_empty() }
+{
+    v.clear()
+    v
+}
+
+fn hands_over(v: Vec<u64>) -> u64
+    ensures { r => r >= 1 }
+{
+    let w = v.clone()
+    count_with_one(move w)
+}
+
+// `mut` parameters
+
+struct Pair { a: u64, b: u64 }
+
+fn set_five(mut n: u64)
+    ensures { r => n == 5 }
+{
+    n = 5
+}
+
+fn bump(mut n: u64) -> u64
+    requires n < 100
+    ensures { r => r == n && n >= 1 && n <= 100 }
+{
+    n += 1
+    n
+}
+
+fn relay(mut n: u64)
+    ensures { r => n == 5 }
+{
+    n = 9
+    set_five(mut n)
+}
+
+fn learns_the_exit(x: u64) -> u64
+    requires x < 50
+    ensures { r => r >= 1 && r <= 105 }
+{
+    let n = x
+    let m = bump(mut n)
+    let k: u64 = 0
+    set_five(mut k)
+    if m == n { n + k } else { 0 }
+}
+
+fn leaves_early(mut n: u64, q: bool) -> u64
+    ensures { r => r == n }
+{
+    if q {
+        n = 7
+        return 7
+    }
+    n = 9
+    9
+}
+
+fn sort2(mut a: u64, mut b: u64)
+    ensures { r => a <= b }
+{
+    if a > b {
+        let t = a
+        a = b
+        b = t
+    }
+}
+
+fn gap(x: u64, y: u64) -> u64
+    ensures { r => r <= 18446744073709551615 }
+{
+    let p = Pair { a: x, b: y }
+    sort2(mut p.a, mut p.b)
+    p.b - p.a
+}
+
+fn advance(mut p: Pair)
+    requires p.a < p.b
+    ensures { r => p.a <= p.b && p.a >= 1 }
+{
+    p.a += 1
+}
+
+fn one_field_only(x: u64) -> u64
+    ensures { r => r == x }
+{
+    let p = Pair { a: 1, b: x }
+    set_five(mut p.a)
+    p.b
+}
+
+fn lends_in_a_loop(n: u64) -> u64
+    ensures { r => r <= 100 }
+{
+    let k: u64 = 0
+    for i in 0..n {
+        assert k <= 100
+        if k < 100 { let _ = bump(mut k) }
+    }
+    k
+}
+
+fn try_nine(mut n: u64, q: bool) -> u64 fails { Short }
+    ensures { r => n == 9 && r == 1 }
+{
+    n = 3
+    if q { fail Short { by: 1 } }
+    n = 9
+    1
+}
+
+fn nine_or_fail(q: bool) -> u64 fails { Short }
+    ensures { r => r == 9 }
+{
+    let n: u64 = 0
+    let _ = try_nine(mut n, q)?
+    n
+}
+
+fn second_of(mut a: u64, b: u64) -> u64
+    requires a < 100
+    ensures { r => r == b }
+{
+    a += 1
+    b
+}
+
+/// A number given beside its own `mut` was copied before the call.
+fn beside_itself(x: u64) -> u64
+    requires x < 100
+    ensures { r => r == x }
+{
+    let n = x
+    second_of(mut n, n)
+}
+
+fn grow(mut v: Vec<u64>, x: u64)
+    ensures { r => v.len() >= 1 }
+{
+    v.push(x)
+}
+
+fn first_of_grown(v: Vec<u64>) -> u64 {
+    let w = v.clone()
+    grow(mut w, 4)
+    w[0]
+}
+
+fn zeroed(mut out: [u8]) -> u64
+    ensures { r => r == out.len() }
+{
+    for i in 0..out.len() { out[i] = 0 }
+    out.len()
+}
+
+// Arrays, tuples and the length field
+
+fn fourth(a: [u8; 4]) -> u64
+    ensures { r => r == 4 && a.len == 4 }
+{
+    let _ = a[3]
+    a.len()
+}
+
+fn row_item(g: [[u32; 8]; 2], i: u64) -> u32
+    requires i < 8
+{
+    g[1][i]
+}
+
+fn table_place(i: u64) -> u8
+    requires i <= 255
+{
+    let t: [u8; 256] = [0; 256]
+    t[i] = 1
+    t[i & 255]
+}
+
+fn counts() -> [u64; 3]
+    ensures { r => r.len() == 3 }
+{
+    let a = [0u64; 3]
+    for i in 0u64..3u64 { a[i] = i }
+    a
+}
+
+fn clear_first(mut out: [u8])
+    requires out.len >= 1
+    ensures { r => out.len >= 1 }
+{
+    out[0] = 0
+}
+
+/// Lent as a slice, an array is still as long as it was.
+fn array_stays_long() -> u8 {
+    let a: [u8; 4] = [1, 2, 3, 4]
+    clear_first(mut a)
+    a[3]
+}
+
+fn field_length(s: str, from: u64) -> u64
+    requires from <= s.len
+    ensures { r => r <= s.len() }
+{
+    s.len - from
+}
+
+fn div_rem(x: u32, y: u32) -> (u32, u32)
+    requires y > 0
+    ensures { r => r.0 <= x && r.1 < y }
+{
+    (x / y, x % y)
+}
+
+fn uses_the_pair(x: u32) -> u32
+    ensures { r => r <= 9 }
+{
+    let (tens, ones) = div_rem(x, 10)
+    if tens == 0 { ones } else { 9 }
+}
+
+fn ordered(p: (u8, u8)) -> (u8, u8)
+    ensures { r => r.0 <= r.1 }
+{
+    if p.0 <= p.1 { p } else { (p.1, p.0) }
+}
+
+fn both_zero(a: u64, b: u64) -> bool
+    ensures { r => r == (a == 0 && b == 0) }
+{
+    match (a, b) {
+        (0, 0) => true,
+        _ => false,
+    }
+}
+
+fn first_changed(t: (u64, bool)) -> u64
+    ensures { r => r == 5 }
+{
+    let u: (u64, bool) = (1, t.1)
+    u.0 = 5
+    u.0
+}

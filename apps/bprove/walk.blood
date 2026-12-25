@@ -3,11 +3,15 @@ namespace bprove
 
 pub const MAX_PATHS: u64 = 512
 
+priv const LEND: str = "`mut` arguments are modelled only for a local name or its field, given to a function by name"
+
 /// Methods that change the text or list they are called on.
 priv fn changes(member: str) -> bool { member == "push" || member == "clear" }
 
-/// What a function takes and gives, when the model covers it.
-pub struct Shape { pub names: Vec<str>, pub tags: Vec<str>, pub ret: str, pub fails: bool, pub body: blood.SurfaceExprId }
+/// What a function takes and gives, when the model covers it. `keeps` says which parameters still hold what
+/// the caller gave when the function ends: its body may have changed the others. `lends` marks the `mut` ones,
+/// whose value at the end is the caller's too.
+pub struct Shape { pub names: Vec<str>, pub tags: Vec<str>, pub keeps: Vec<bool>, pub lends: Vec<bool>, pub ret: str, pub fails: bool, pub wraps: bool, pub body: blood.SurfaceExprId }
 
 pub fn find_fn(tree: blood.Surface, name: str) -> Option<u64> {
     let found: Option<u64> = .None
@@ -22,8 +26,12 @@ pub fn find_fn(tree: blood.Surface, name: str) -> Option<u64> {
 
 pub fn shape(tree: blood.Surface, item: blood.SurfaceItem) -> Shape fails { Unsupported } {
     let at = item.span.lo
+    let wraps = false
     for a in item.attrs {
-        if a.path != "inline" { fail no(at, "attribute @${a.path} may change what the code means") }
+        if a.path == "inline" || a.path == "cold" { continue }
+        let mode = if a.path == "overflow" && a.args.len() == 1 && tree.exprs[a.args[0].value.index()].kind.clone() is .Path { name } { name.clone() } else { "" }
+        if mode != "wrap" && mode != "trap" { fail no(at, "attribute @${a.path} may change what the code means") }
+        wraps = mode == "wrap"
     }
     match item.kind {
         .Fn { generics, params, ret, needs_row, fails_row, body } => {
@@ -31,14 +39,17 @@ pub fn shape(tree: blood.Surface, item: blood.SurfaceItem) -> Shape fails { Unsu
             if needs_row.is_some() { fail no(at, "functions with `needs` are not modelled") }
             let names: Vec<str> = []
             let tags: Vec<str> = []
+            let keeps: Vec<bool> = []
+            let lends: Vec<bool> = []
             for p in params {
-                if !(p.binder is .View) { fail no(p.span.lo, "`mut` and `move` parameters are not modelled") }
+                lends.push(p.binder is .Mut)
+                keeps.push(p.binder is .View)
                 names.push(p.name.clone())
                 tags.push(tag_for(tree, p.ty)?)
             }
             let back = "()"
             if ret is .Some(r) { back = tag_for(tree, r)? }
-            Shape { names: move names, tags: move tags, ret: move back, fails: !(fails_row is .None), body }
+            Shape { names: move names, tags: move tags, keeps: move keeps, lends: move lends, ret: move back, fails: !(fails_row is .None), wraps, body }
         }
         _ => fail no(at, "not a function"),
     }
@@ -53,13 +64,15 @@ priv fn lookup(st: State, name: str) -> Option<u64> {
 }
 
 priv fn part(v: Val, name: str, at: u32) -> Val fails { Unsupported } {
-    if v.kind.starts_with("struct:") { for p in v.parts { if p.name == name { return p.val.clone() } } }
+    // The field form `s.len` still reads the length of texts, slices and arrays.
+    if v.kind.starts_with("struct:") || v.kind.starts_with("tuple:") || name == "len" { for p in v.parts { if p.name == name { return p.val.clone() } } }
     fail no(at, "no field $name here")
 }
 
 /// `v` with the field that `path[k..]` leads to replaced by `x`.
 priv fn with_part(v: Val, path: Vec<str>, k: u64, x: Val, at: u32) -> Val fails { Unsupported } {
     if k == path.len() { return x.clone() }
+    if !v.kind.starts_with("struct:") { fail no(at, "only a struct's field can be assigned") }
     let _ = part(v, path[k], at)?
     let r = v.clone()
     for i in 0..r.parts.len() {
@@ -144,7 +157,7 @@ priv fn method(tree: blood.Surface, recv: Val, path: Vec<str>, member: str, args
         if listed { v.yes[0].push("1 ≤ $len") }
         return Out { st: move s, val: move v }
     }
-    if changes(member) && !path.is_empty() {
+    if changes(member) && !path.is_empty() && (!listed || list_parts(recv.kind).0.is_empty()) {
         if member == "clear" && args.is_empty() { return Out { st: write_place(st, path, sized(recv.kind, "0"), at)?, val: nothing() } }
         if member == "push" && args.len() == 1 {
             let s = st.clone()
@@ -192,16 +205,22 @@ priv fn ensures_parts(tree: blood.Surface, id: blood.SurfaceExprId) -> (str, blo
     }
 }
 
-priv fn call(tree: blood.Surface, name: str, args: Vec<Val>, mut cx: Cx, st0: State, at: u32) -> Vec<Out> fails { Unsupported } {
+/// `lent` holds the place each `mut` argument names, [] for the other arguments.
+priv fn call(tree: blood.Surface, name: str, args: Vec<Val>, lent: Vec<Vec<str>>, mut cx: Cx, st0: State, at: u32) -> Vec<Out> fails { Unsupported } {
     let .Some(i) = find_fn(tree, name) else { fail no(at, "call to $name, which is not a function in this file") }
     let item = tree.items[i].clone()
     let sh = shape(tree, item)?
     if sh.names.len() != args.len() { fail no(at, "default arguments are not modelled") }
     if !cx.calls.contains(name) { cx.calls.push(name.clone()) }
+    let was = cx.wraps
+    cx.wraps = false
     let st = st0.clone()
     let env: Vec<Bind> = []
     for k in 0..args.len() {
-        let (s, v) = coerce(tree, mut cx, st, args[k], sh.tags[k], at)?
+        if sh.lends[k] == lent[k].is_empty() { fail no(at, "$name takes argument ${k + 1} another way") }
+        // A `mut` argument is the caller's own variable, so a later argument may have changed it.
+        let given = if sh.lends[k] { read_place(st0, lent[k], at)? ?? args[k].clone() } else { args[k].clone() }
+        let (s, v) = coerce(tree, mut cx, st, given, sh.tags[k], at)?
         st = move s
         env.push(Bind { name: sh.names[k].clone(), val: move v })
     }
@@ -222,41 +241,56 @@ priv fn call(tree: blood.Surface, name: str, args: Vec<Val>, mut cx: Cx, st0: St
     }
     let out: Vec<Out> = []
     for s in sts {
+        // What the body did to its `mut` and `move` parameters is unknown, however it ends.
+        let t = s.clone()
+        t.env = st0.env.clone()
+        let after = env.clone()
+        for k in 0..after.len() {
+            if sh.keeps[k] { continue }
+            after[k].val = fresh(tree, mut cx, mut t, sh.tags[k], "")?
+            if !sh.lends[k] { continue }
+            // An array keeps its length however it was lent, and what its items hold isn't tracked.
+            let was = read_place(t, lent[k], at)? ?? nothing()
+            if was.kind.starts_with("list:") && !list_parts(was.kind).0.is_empty() { continue }
+            t = write_place(t, lent[k], after[k].val, at)?
+        }
+        let home = t.env.clone()
         if sh.fails {
             // A failing call promises nothing about a result.
-            let f = s.clone()
-            f.env = st0.env.clone()
+            let f = t.clone()
             // Whether it fails is up to the callee, so nothing on this path is fixed by the inputs.
             let _ = maybe(tree, mut cx, mut f)?
             out.push(Out { st: move f, val: nothing(), done: true, jump: .Raw })
         }
         // The result is unknown except for what the callee's `ensures` says.
-        let t = s.clone()
         let r = if sh.ret == "()" { nothing() } else { fresh(tree, mut cx, mut t, sh.ret, "")? }
         let known: Vec<State> = [move t]
         for c in item.contracts {
             if !c.promise { continue }
             let (rname, cond) = ensures_parts(tree, c.cond)?
             for k in 0..known.len() {
-                known[k].env = env.clone()
+                known[k].env = after.clone()
                 known[k].env.push(Bind { name: rname.clone(), val: r.clone() })
             }
             known = assume_clause(tree, cond, mut cx, known)?
         }
         for k in known {
             let back = k.clone()
-            back.env = st0.env.clone()
+            back.env = home.clone()
             out.push(Out { st: move back, val: r.clone() })
         }
     }
+    cx.wraps = was
     out
 }
+
+priv fn copied(v: Val) -> bool { v.unit || is_num(v) || is_bool(v) }
 
 /// Lists, texts and structs are passed as views, so a later operand that changes one would be seen
 /// through an earlier one. Numbers and bools are copied.
 priv fn still(tree: blood.Surface, id: blood.SurfaceExprId, earlier: Vec<Val>) fails { Unsupported } {
     for v in earlier {
-        if v.unit || is_num(v) || is_bool(v) { continue }
+        if copied(v) { continue }
         let names: Vec<str> = []
         assigned(tree, id, mut names)?
         if !names.is_empty() { fail no(tree.exprs[id.index()].span.lo, "an operand that changes a variable is not modelled here") }
@@ -284,12 +318,12 @@ priv fn several(tree: blood.Surface, ids: Vec<blood.SurfaceExprId>, mut cx: Cx, 
     paths
 }
 
-priv fn bare(tree: blood.Surface, args: Vec<blood.SurfaceArg>) -> Vec<blood.SurfaceExprId> fails { Unsupported } {
+priv fn bare(tree: blood.Surface, args: Vec<blood.SurfaceArg>, lent: Vec<Vec<str>>) -> Vec<blood.SurfaceExprId> fails { Unsupported } {
     let ids: Vec<blood.SurfaceExprId> = []
-    for a in args {
-        // `move x` hands over the same value; `mut x` would let the callee change it.
-        if a.binder is .Mut { fail no(tree.exprs[a.value.index()].span.lo, "`mut` arguments are not modelled") }
-        ids.push(a.value)
+    for k in 0..args.len() {
+        // `move x` hands over the same value; `mut x` lets the callee change it.
+        if args[k].binder is .Mut && (k >= lent.len() || lent[k].is_empty()) { fail no(tree.exprs[args[k].value.index()].span.lo, LEND) }
+        ids.push(args[k].value)
     }
     ids
 }
@@ -382,12 +416,27 @@ priv fn matches(tree: blood.Surface, v: Val, pat: blood.SurfacePatId, mut cx: Cx
             }
             (move live, move miss)
         }
+        .Tuple { items } => {
+            if v.parts.len() != items.len() || !(v.kind.starts_with("struct:(") || v.kind.starts_with("tuple:")) { fail no(at, "this pattern is not modelled") }
+            let live: Vec<State> = [st.clone()]
+            let miss: Vec<State> = []
+            for k in 0..items.len() {
+                let next: Vec<State> = []
+                for s in live {
+                    let (h, m) = matches(tree, v.parts[k].val, items[k], mut cx, s)?
+                    for y in h { next.push(y.clone()) }
+                    for y in m { miss.push(cut(y, st.env.len())) }
+                }
+                live = move next
+            }
+            (move live, move miss)
+        }
         _ => fail no(at, "this pattern is not modelled"),
     }
 }
 
-/// Every name `id` may assign. Fails on anything `eval` doesn't model, so no change goes unseen.
-priv fn assigned(tree: blood.Surface, id: blood.SurfaceExprId, mut names: Vec<str>) fails { Unsupported } {
+/// The expressions directly inside `id`. Fails on anything `eval` doesn't model, so nothing goes unseen.
+priv fn children(tree: blood.Surface, id: blood.SurfaceExprId) -> Vec<blood.SurfaceExprId> fails { Unsupported } {
     let e = tree.exprs[id.index()].clone()
     let kids: Vec<blood.SurfaceExprId> = []
     match e.kind {
@@ -400,7 +449,8 @@ priv fn assigned(tree: blood.Surface, id: blood.SurfaceExprId, mut names: Vec<st
         .Default { operand, fallback } => { kids.push(operand); kids.push(fallback) }
         .Binary { lhs, rhs, .. } => { kids.push(lhs); kids.push(rhs) }
         .Index { base, index } => { kids.push(base); kids.push(index) }
-        .List { items } => { for i in items { kids.push(i) } }
+        .List { items } | .Tuple { items } => { for i in items { kids.push(i) } }
+        .Repeat { value, .. } => kids.push(value),
         .Is { value, .. } => kids.push(value),
         .If { cond, then_branch, else_branch } => {
             kids.push(cond)
@@ -427,33 +477,18 @@ priv fn assigned(tree: blood.Surface, id: blood.SurfaceExprId, mut names: Vec<st
         }
         .Break { value } => { if value is .Some(v) { kids.push(v) } }
         .Recur { args } => { for a in args { kids.push(a) } }
-        .DotCall { recv, member, args, .. } => {
-            if place_of(tree, recv) is .Some(path) && changes(member) { if !names.contains(path[0]) { names.push(path[0].clone()) } } else { kids.push(recv) }
+        .DotCall { recv, args, .. } => {
+            kids.push(recv)
             for a in args { kids.push(a.value) }
         }
-        .Assign { place, value } => {
-            kids.push(value)
-            if tree.exprs[place.index()].kind.clone() is .Index { base, index } {
-                // Lists only track their length, which storing an item keeps.
-                if place_of(tree, base).is_none() { fail no(e.span.lo, "only assignment to a local list's item is modelled") }
-                kids.push(index)
-            } else {
-                let .Some(path) = place_of(tree, place) else { fail no(e.span.lo, "only assignment to a local name or its field is modelled") }
-                if !names.contains(path[0]) { names.push(path[0].clone()) }
-            }
-        }
+        .Assign { place, value } => { kids.push(place); kids.push(value) }
         .Block { stmts, tail } => {
             for s in stmts { kids.push(s) }
             if tail is .Some(t) { kids.push(t) }
         }
         .Return { value } => { if value is .Some(v) { kids.push(v) } }
         .Assert { cond } => kids.push(cond),
-        .Call { callee, args, .. } => {
-            if place_of(tree, callee) is .Some(path) {
-                if path.len() > 1 && changes(path[path.len() - 1]) && !names.contains(path[0]) { names.push(path[0].clone()) }
-            }
-            for a in args { kids.push(a.value) }
-        }
+        .Call { args, .. } => { for a in args { kids.push(a.value) } }
         .For { start, end, body, .. } => {
             kids.push(start)
             if end is .Some(x) { kids.push(x) }
@@ -462,7 +497,49 @@ priv fn assigned(tree: blood.Surface, id: blood.SurfaceExprId, mut names: Vec<st
         .While { cond, body } => { kids.push(cond); kids.push(body) }
         _ => fail no(e.span.lo, "this is not modelled inside a loop"),
     }
-    for k in kids { assigned(tree, k, mut names)? }
+    kids
+}
+
+/// Every name `id` may assign.
+priv fn assigned(tree: blood.Surface, id: blood.SurfaceExprId, mut names: Vec<str>) fails { Unsupported } {
+    let e = tree.exprs[id.index()].clone()
+    let places: Vec<Vec<str>> = []
+    let lends: Vec<blood.SurfaceArg> = []
+    match e.kind {
+        .DotCall { recv, member, args, .. } => {
+            if place_of(tree, recv) is .Some(path) && changes(member) { places.push(path.clone()) }
+            lends = args.clone()
+        }
+        .Call { callee, args, .. } => {
+            if place_of(tree, callee) is .Some(path) && path.len() > 1 && changes(path[path.len() - 1]) { places.push(path.clone()) }
+            lends = args.clone()
+        }
+        .Assign { place, .. } => {
+            if tree.exprs[place.index()].kind.clone() is .Index { base, .. } {
+                // Lists only track their length, which storing an item keeps.
+                if place_of(tree, base).is_none() { fail no(e.span.lo, "only assignment to a local list's item is modelled") }
+            } else {
+                let .Some(path) = place_of(tree, place) else { fail no(e.span.lo, "only assignment to a local name or its field is modelled") }
+                places.push(path.clone())
+            }
+        }
+        _ => {}
+    }
+    for a in lends {
+        if !(a.binder is .Mut) { continue }
+        let .Some(path) = place_of(tree, a.value) else { fail no(e.span.lo, LEND) }
+        places.push(path.clone())
+    }
+    for p in places { if !names.contains(p[0]) { names.push(p[0].clone()) } }
+    for k in children(tree, id)? { assigned(tree, k, mut names)? }
+}
+
+/// Whether `id` reads or changes the local `name` anywhere.
+priv fn mentions(tree: blood.Surface, id: blood.SurfaceExprId, name: str) -> bool fails { Unsupported } {
+    if place_of(tree, id) is .Some(path) && path[0] == name { return true }
+    if tree.exprs[id.index()].kind.clone() is .Call { callee, .. } && mentions(tree, callee, name)? { return true }
+    for k in children(tree, id)? { if mentions(tree, k, name)? { return true } }
+    false
 }
 
 /// The `assert`s that open a loop body: what must be true at the start of every round.
@@ -487,7 +564,7 @@ priv fn any_round(tree: blood.Surface, body: blood.SurfaceExprId, mut cx: Cx, st
         if !names.contains(s.env[k].name) { continue }
         let v = s.env[k].val.clone()
         let tag = tag_of(v)
-        if v.unit || tag.is_empty() || tag == "float" || tag.starts_with("variant:") { fail no(at, "give ${s.env[k].name} a type, as in `let ${s.env[k].name}: u64 = 0`") }
+        if v.unit || !(settled(tag) || tag == "list:?") { fail no(at, "give ${s.env[k].name} a type, as in `let ${s.env[k].name}: u64 = 0`") }
         let x = if tag == "list:?" { sized("list:?", fresh(tree, mut cx, mut s, "u64", "")?.num) } else { fresh(tree, mut cx, mut s, tag, "")? }
         s.env[k].val = move x
     }
@@ -562,6 +639,7 @@ priv fn distances(tree: blood.Surface, cond: blood.SurfaceExprId) -> Vec<(blood.
 /// Both ends of a distance in state `st`, or None when they aren't one plain pair of numbers.
 priv fn measure(tree: blood.Surface, p: (blood.SurfaceExprId, blood.SurfaceExprId), mut cx: Cx, st: State) -> Option<(State, str, str)> {
     let was = cx.assume
+    let wraps = cx.wraps
     cx.assume = true
     let got: Option<(State, str, str)> = .None
     try {
@@ -575,6 +653,7 @@ priv fn measure(tree: blood.Surface, p: (blood.SurfaceExprId, blood.SurfaceExprI
         Unsupported { .. } => {}
     }
     cx.assume = was
+    cx.wraps = wraps
     got
 }
 
@@ -678,8 +757,26 @@ pub fn eval(tree: blood.Surface, id: blood.SurfaceExprId, mut cx: Cx, st: State)
         .List { items } => {
             for p in several(tree, items, mut cx, st, mut out)? {
                 let kind = "list:?"
-                for v in p.1 { let t = tag_of(v); if !t.is_empty() && t != "float" && !t.starts_with("variant:") && !t.contains("?") { kind = "list:$t" } }
+                for v in p.1 { let t = tag_of(v); if settled(t) { kind = "list:$t" } }
                 out.push(Out { st: p.0.clone(), val: sized(kind, "${items.len()}") })
+            }
+        }
+        .Repeat { value, len } => {
+            for p in several(tree, [value], mut cx, st, mut out)? {
+                let t = tag_of(p.1[0])
+                out.push(Out { st: p.0.clone(), val: sized(if settled(t) { "list:$len#$t" } else { "list:?" }, "$len") })
+            }
+        }
+        .Tuple { items } => {
+            for p in several(tree, items, mut cx, st, mut out)? {
+                let r = Val { kind: "struct:" }
+                for k in 0..items.len() {
+                    let t = tag_of(p.1[k])
+                    if p.1[k].unit { fail no(at, "`()` in a tuple is not modelled") }
+                    r.kind = if settled(t) && r.kind.starts_with("struct:") { "${r.kind}($t)" } else { "tuple:${items.len()}" }
+                    r.parts.push(Bind { name: "$k", val: p.1[k].clone() })
+                }
+                out.push(Out { st: p.0.clone(), val: move r })
             }
         }
         .Index { base, index } => {
@@ -689,7 +786,7 @@ pub fn eval(tree: blood.Surface, id: blood.SurfaceExprId, mut cx: Cx, st: State)
                 let (s, i) = coerce(tree, mut cx, p.0, p.1[1], "u64", at)?
                 let len = v.parts[0].val.num.clone()
                 let s2 = must(mut cx, s, "$len ≤ ${i.num}", "${i.num} < $len", "index stays inside the list", at)
-                let x = fresh(tree, mut cx, mut s2, v.kind[5..v.kind.len()].clone(), "")?
+                let x = fresh(tree, mut cx, mut s2, list_parts(v.kind).1, "")?
                 out.push(Out { st: move s2, val: move x })
             }
         }
@@ -843,7 +940,7 @@ pub fn eval(tree: blood.Surface, id: blood.SurfaceExprId, mut cx: Cx, st: State)
             for r in eval(tree, recv, mut cx, st)? {
                 if r.done { out.push(r.clone()); continue }
                 for a in args { still(tree, a.value, [r.val.clone()])? }
-                for p in several(tree, bare(tree, args)?, mut cx, r.st, mut out)? { out.push(method(tree, r.val, path, member, p.1, mut cx, p.0, at)?) }
+                for p in several(tree, bare(tree, args, [])?, mut cx, r.st, mut out)? { out.push(method(tree, r.val, path, member, p.1, mut cx, p.0, at)?) }
             }
         }
         .Path { name } => {
@@ -954,7 +1051,7 @@ pub fn eval(tree: blood.Surface, id: blood.SurfaceExprId, mut cx: Cx, st: State)
                     let .Some(was) = read_place(s, path, at)? else { fail no(at, "assignment to unknown name ${path[0]}") }
                     let tag = tag_of(was)
                     // A local that began as a bare literal, `.None` or `[]` takes the first full type it meets.
-                    let open = tag.is_empty() || tag == "float" || tag == "list:?" || tag.starts_with("variant:")
+                    let open = !settled(tag)
                     let x = v.val.clone()
                     if open {
                         if x.unit || is_num(was) != is_num(x) { fail no(at, "give ${path[0]} a type") }
@@ -1004,13 +1101,15 @@ pub fn eval(tree: blood.Surface, id: blood.SurfaceExprId, mut cx: Cx, st: State)
             }
         }
         .Call { callee, type_args, args } => {
-            let ids = bare(tree, args)?
             let name = match tree.exprs[callee.index()].kind.clone() {
                 .Path { name } => name.clone(),
                 .ImplicitVariant { name } if !name.is_empty() => ".$name",
                 _ => fail no(at, "only calls by name are modelled"),
             }
             let path = name.split(".")
+            let lent: Vec<Vec<str>> = []
+            if path.len() == 1 { for a in args { lent.push(if a.binder is .Mut { place_of(tree, a.value) ?? [] } else { [] }) } }
+            let ids = bare(tree, args, lent)?
             if name == "Vec.new" && ids.is_empty() && lookup(st, "Vec").is_none() {
                 let kind = if type_args.len() == 1 { "list:${tag_for(tree, type_args[0])?}" } else { "list:?" }
                 return [Out { st: st.clone(), val: sized(kind, "0") }]
@@ -1029,7 +1128,11 @@ pub fn eval(tree: blood.Surface, id: blood.SurfaceExprId, mut cx: Cx, st: State)
                     let .Some(made) = variant(tree, name, got, mut cx, p.0, at)? else { fail no(at, "call to $name is not modelled") }
                     out.push(Out { st: made.0.clone(), val: made.1.clone() })
                 } else {
-                    for o in call(tree, name, p.1, mut cx, p.0, at)? { out.push(o.clone()) }
+                    for k in 0..lent.len() {
+                        // Blood refuses to lend what another argument still views, but an Option field gets through.
+                        for j in 0..ids.len() { if !lent[k].is_empty() && j != k && !copied(p.1[j]) && mentions(tree, ids[j], lent[k][0])? { fail no(at, "a `mut` argument that another argument reads is not modelled") } }
+                    }
+                    for o in call(tree, name, p.1, lent, mut cx, p.0, at)? { out.push(o.clone()) }
                 }
             }
         }
@@ -1049,7 +1152,7 @@ pub fn eval(tree: blood.Surface, id: blood.SurfaceExprId, mut cx: Cx, st: State)
                 }
                 let v = p.1[0].clone()
                 if !v.kind.starts_with("list:") || v.kind == "list:?" { fail no(at, "only ranges and lists can be looped over") }
-                for o in for_range(tree, name, number("0", "u64"), v.parts[0].val, v.kind[5..v.kind.len()].clone(), body, mut cx, p.0, at)? { out.push(o.clone()) }
+                for o in for_range(tree, name, number("0", "u64"), v.parts[0].val, list_parts(v.kind).1, body, mut cx, p.0, at)? { out.push(o.clone()) }
             }
         }
         .While { cond, body } => { for o in while_loop(tree, cond, body, mut cx, st, at)? { out.push(o.clone()) } }
@@ -1075,8 +1178,10 @@ pub fn goals_of(tree: blood.Surface, item: blood.SurfaceItem) -> Cx fails { Unsu
     }
     for s in starts { cx.starts.push(goal("", item.span.lo, s)) }
     for s in starts {
-        let params = s.env.clone()
-        for o in eval(tree, sh.body, mut cx, s)? {
+        cx.wraps = sh.wraps
+        let ends = eval(tree, sh.body, mut cx, s)?
+        cx.wraps = false
+        for o in ends {
             // A failing path gives no result, so `ensures` says nothing about it.
             if o.done && (o.jump == .Raw || o.jump == .Fail) { continue }
             if o.done && o.jump != .Return { fail no(item.span.lo, "`break` or `continue` outside a loop") }
@@ -1084,8 +1189,8 @@ pub fn goals_of(tree: blood.Surface, item: blood.SurfaceItem) -> Cx fails { Unsu
             for c in item.contracts {
                 if !c.promise { continue }
                 let (rname, cond) = ensures_parts(tree, c.cond)?
-                let t = st.clone()
-                t.env = params.clone()
+                // Blood reads a parameter here as the body left it. The parameters are the first names.
+                let t = cut(st, sh.names.len())
                 t.env.push(Bind { name: rname, val: v.clone() })
                 for q in eval(tree, cond, mut cx, t)? {
                     if q.done || !is_bool(q.val) { fail no(item.span.lo, "a contract must be a bool") }

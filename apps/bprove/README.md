@@ -1,0 +1,74 @@
+# bprove
+
+Proves `requires`, `ensures` and `assert` in Blood code before it runs, for every input, or shows an input that breaks them.
+Part of an unofficial fork of [Blood](https://github.com/anomalyco/blood); not made or endorsed by the Blood team.
+
+```blood
+fn average(a: u64, b: u64) -> u64
+    ensures { r => (r >= a || r >= b) && (r <= a || r <= b) }
+{
+    if a <= b { a + (b - a) / 2 } else { b + (a - b) / 2 }
+}
+
+fn bad_average(a: u64, b: u64) -> u64
+    ensures { r => r <= a || r <= b }
+{
+    (a + b) / 2
+}
+```
+
+```
+PROVED       average (line 11): 14 checks
+BROKEN       bad_average (line 32)
+             line 35: `+` does not overflow, when a = 18446744073709551615, b = 1
+```
+
+It walks every path of a function and turns each thing that could go wrong into a small theorem: a broken contract, overflow,
+division by zero, an index outside a list, a `match` that misses a case. [AnTT](https://github.com/anthropics/rattle), the proof
+checker of Rattle, must prove each theorem. A function counts as proved only when AnTT accepted all of them.
+
+## Use
+
+You need Blood 0.0.23, and AnTT built from Rattle commit `3237c14` (`cd antt && cargo build --release --bin antt`). On Linux:
+
+```sh
+blood build bprove.main -o ~/.local/bin/bprove
+ANTT_HOME=/path/to/rattle/antt apps/bprove/prove.sh file.blood     # a file inside a Blood package
+```
+
+| Verdict | Meaning |
+|---|---|
+| `PROVED` | the contract holds and nothing traps, for every input that meets `requires` |
+| `BROKEN` | it doesn't, with an input that shows it where one was found |
+| `NOT PROVED` | no proof and no input found: it may still be true |
+| `IF IT ENDS` | proved, but a loop or recursion may never end |
+| `CONDITIONAL` | proved, but it calls something that isn't |
+| `IMPOSSIBLE` | no input meets `requires` |
+| `NO CHECKS` | there was nothing to prove |
+| `UNSUPPORTED` | it uses something bprove doesn't model |
+
+Exit status: 0 when everything is proved, 1 when something isn't, 2 when there are no verdicts.
+
+A loop needs its invariant as `assert`s at the start of its body.
+
+## What it covers
+
+Integers of every width, signed and wrapping; `bool`; lengths of `str`, `Vec`, slices and arrays; structs, tuples, enums, `Option`,
+`match`; `for` and `while`; calls, `mut` parameters and `fails`.
+
+It tracks how long a list or text is, not what is in it. `f64` values, shifts and bit operations are mostly unknown to it.
+Generics, closures, `needs`, constants, `std` calls and functions from other files are `UNSUPPORTED`. So most real code is still
+out of reach: of the 588 functions it looks at in Blood's standard library, 11 are proved, 25 are conditional and 525 unsupported.
+
+## How far to trust it
+
+- The translation from Blood to theorems is hand-written and is not itself proved. A mistake there could accept a false contract.
+- `contracts/` holds true and deliberately false contracts, including holes that earlier versions had. `check-contracts.sh`
+  compares every verdict with `expected.txt` on each commit.
+- `fuzz.py` writes random functions, runs the proved ones natively and looks for one that breaks. @FUZZ@
+- It assumes the file passes `blood check`; `prove.sh` runs that first.
+
+## Credit
+
+Blood is MIT licensed, by its authors. AnTT is Apache-2.0, by Anthropic, and is not included here. Rudi Cilibrasi's SMT prototype for
+Blood contracts showed which cases an earlier version was missing.

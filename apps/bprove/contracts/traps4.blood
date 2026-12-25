@@ -1,0 +1,254 @@
+/// Every contract here is FALSE, or its body can trap, except in the part "nothing to prove"
+/// and the helpers marked true. If bprove ever prints PROVED for another one, the prover is broken.
+namespace traps4
+
+struct Short { by: u64 }
+
+// Nothing to prove: true, but each must be NO CHECKS
+
+fn says_true(x: u64) -> u64 ensures { r => true } { x }
+
+fn only_requires(x: u64) requires x > 3 {}
+
+// `@cold` and suffixed literals
+
+// x = 7
+@cold
+fn cold_edge(x: u64) -> u64 requires x <= 7u64 ensures { r => r <= 7u64 } { x + 1u64 }
+
+// x = 255
+fn past_byte(x: u8) -> u8 requires x > 0 { x + 1u8 }
+
+// always
+fn lowest_negated() -> i8 ensures { r => r != 1 } { let a = -128i8
+ -a }
+
+// x = 0
+fn zero_arm(x: u8) -> u8 ensures { r => r >= 2u8 } { match x { 0u8 => 1u8, _ => 2u8 } }
+
+// always
+fn wrong_sign() -> i32 ensures { r => r == 5i32 } { -5i32 }
+
+// `@overflow(wrap)`
+
+// x = 255
+@overflow(wrap)
+fn wrap_grows(x: u8) -> u8 ensures { r => r > x } { x + 1 }
+
+// x = 0
+@overflow(wrap)
+fn wrap_shrinks(x: u32) -> u32 ensures { r => r < x } { x - 1 }
+
+// x = 16, y = 16
+@overflow(wrap)
+fn wrap_product(x: u8, y: u8) -> u8 requires x > 0 && y > 0 ensures { r => r > 0 } { x * y }
+
+// x = 127
+@overflow(wrap)
+fn wrap_signed_grows(x: i8) -> i8 ensures { r => r > x } { x + 1 }
+
+// x = -128
+@overflow(wrap)
+fn wrap_signed_shrinks(x: i8) -> i8 ensures { r => r < x } { x - 1 }
+
+// x = 64
+@overflow(wrap)
+fn wrap_signed_doubles(x: i8) -> i8 requires x >= 0 ensures { r => r >= 0 } { x * 2 }
+
+// x = -128
+@overflow(wrap)
+fn wrap_negates(x: i8) -> i8 requires x < 0 ensures { r => r > 0 } { -x }
+
+// y = 0
+@overflow(wrap)
+fn wrap_div_zero(x: u8, y: u8) -> u8 ensures { r => r <= x } { x / y }
+
+// x = -128, y = -1
+@overflow(wrap)
+fn wrap_div_min(x: i8, y: i8) -> i8 requires y != 0 { x / y }
+
+// x = -128, y = -1
+@overflow(wrap)
+fn wrap_rem_min(x: i8, y: i8) -> i8 requires y != 0 { x % y }
+
+// x = 8, n = 8: the count is taken modulo 8
+@overflow(wrap)
+fn wrap_shift_clears(x: u8, n: u8) -> u8 requires n >= 8 ensures { r => r == 0 } { x >> n }
+
+// x = 255: a contract stays checked
+@overflow(wrap)
+fn wrap_in_ensures(x: u8) -> u8 ensures { r => r == x + 1 } { x + 1 }
+
+// True, for the trap below to call
+fn plain_next(x: u8) -> u8 requires x + 1 > 0 { x }
+
+// x = 255: so does the contract of a function it calls
+@overflow(wrap)
+fn wrap_in_requires(x: u8) -> u8 ensures { r => true } { plain_next(x) }
+
+@inline
+fn checked_next(x: u8) -> u8 { x + 1 }
+
+// x = 255: `checked_next` keeps its own mode
+@overflow(wrap)
+fn wrap_calls_checked(x: u8) -> u8 ensures { r => r >= 0 } { checked_next(x) }
+
+// x = 255: and wrapping ends with the function that asked for it
+fn after_wrapped_call(x: u8) -> u8 requires x > 0 { wrap_free(x) + x }
+
+// True, for the trap above to call
+@overflow(wrap)
+fn wrap_free(x: u8) -> u8 ensures { r => r >= 0 } { x + 0 }
+
+// `move` parameters
+
+// v = []: `ensures` reads `v` after the push
+fn move_counted_before(move v: Vec<u64>) -> u64 ensures { r => r == v.len() } { let n = v.len()
+ v.push(1)
+ n }
+
+// always
+fn move_number_kept(move n: u64) -> u64 requires n < 100 ensures { r => n < r } { n += 1
+ n }
+
+// True, for the trap below to call
+fn grown(move v: Vec<u64>) -> u64 ensures { r => r == v.len() } { v.push(1)
+ v.len() }
+
+// v = []: `grown` speaks about its own `v`, not the one handed over
+fn move_grows_elsewhere(v: Vec<u64>) -> u64 ensures { r => r == v.len() } { let w = v.clone()
+ grown(move w) }
+
+// True, for the trap below to call
+fn grown_number(move n: u64) -> u64 requires n < 9 ensures { r => r == n } { n += 1
+ n }
+
+// always
+fn move_number_elsewhere() -> u64 ensures { r => r == 1 } { let a: u64 = 1
+ grown_number(a) }
+
+// `mut` parameters
+
+// True, for the traps below to call
+fn set_five(mut n: u64) ensures { r => n == 5 } { n = 5 }
+
+// True, for the traps below to call
+fn set_vaguely(mut n: u64) ensures { r => n >= 5 } { n = 7 }
+
+// True, for the traps below to call
+fn five_or_fail(mut n: u64, q: bool) -> u64 fails { Short } ensures { r => n == 5 } { n = 3
+ if q { fail Short { by: 1 } }
+ n = 5
+ 1 }
+
+// n = 1: `ensures` reads `n` as the body left it
+fn mut_as_it_was(mut n: u64) requires n == 1 ensures { r => n == 1 } { n += 1 }
+
+// n = 18446744073709551615
+fn mut_overflows(mut n: u64) requires n > 0 { n += 1 }
+
+// q = true
+fn mut_early(mut n: u64, q: bool) -> u64 ensures { r => r == n } { if q { n = 7
+ return 8 }
+ n }
+
+// n = 1: the inner `n` is another variable
+fn mut_shadowed(mut n: u64) ensures { r => n == 9 } { let n: u64 = 9
+ let _ = n }
+
+// always
+fn mut_remembered() -> u64 ensures { r => r == 1 } { let n: u64 = 1
+ set_five(mut n)
+ n }
+
+// always: only `n >= 5` is known
+fn mut_guessed() -> u64 ensures { r => r == 5 } { let n: u64 = 1
+ set_vaguely(mut n)
+ n }
+
+// q = true: a failing call keeps what it changed
+fn mut_undone(q: bool) -> u64 ensures { r => r == 1 || r == 5 } { let n: u64 = 1
+ let _ = five_or_fail(mut n, q) ?? 0
+ n }
+
+// q = true: and it owes no `ensures`
+fn mut_promised(q: bool) -> u64 ensures { r => r >= 5 } { let n: u64 = 1
+ let _ = five_or_fail(mut n, q) ?? 0
+ n }
+
+// n = 1
+fn mut_in_loop(n: u64) -> u64 ensures { r => r == 0 } { let k: u64 = 0
+ for i in 0..n { set_five(mut k) }
+ k }
+
+// x = 0
+fn mut_field_kept(x: u64) -> u64 ensures { r => r == x } { let p = Two { a: x, b: x }
+ set_five(mut p.a)
+ p.a }
+
+struct Two { a: u64, b: u64 }
+
+// True, for the trap below to call
+fn wants_one(mut a: u64, b: u64) requires a == 1 { a = b }
+
+// True, for the trap below to call
+fn raises(mut a: u64) -> u64 ensures { r => a == 5 } { a = 5
+ 0 }
+
+// always: the second argument changes `n` before the call starts
+fn mut_changed_by_argument() ensures { r => true } { let n: u64 = 1
+ wants_one(mut n, raises(mut n)) }
+
+// True, for the trap below to call
+fn drains(mut v: Vec<u64>) ensures { r => v.len() == 0 } { v.clear() }
+
+// always
+fn mut_list_drained() -> u64 ensures { r => r == 1 } { let v: Vec<u64> = [1]
+ drains(mut v)
+ v[0] }
+
+// v = []: `mut` on a slice still can't reach past its end
+fn mut_slice_end(mut out: [u8]) requires out.len() < 9 { out[out.len()] = 0 }
+
+// Arrays, tuples and the length field
+
+// i = 4
+fn array_end(a: [u8; 4], i: u64) -> u8 requires i <= 4 { a[i] }
+
+// i = 2: the inner length is not the outer one
+fn array_outer(g: [[u32; 8]; 2], i: u64) -> u32 requires i < 8 { g[i][0] }
+
+// i = 255
+fn array_too_short(i: u8) -> u8 ensures { r => r == 0 } { let t: [u8; 255] = [0; 255]
+ t[i.to_u64()] }
+
+// always
+fn array_item_kept() -> u8 ensures { r => r == 1 } { let a: [u8; 2] = [1, 2]
+ a[0] = 9
+ a[0] }
+
+// True, for the trap below to call
+fn clear_one(mut out: [u8]) requires out.len >= 1 ensures { r => out.len >= 1 } { out[0] = 0 }
+
+// always: an array lent to a function may come back changed
+fn array_lent_kept() -> u8 ensures { r => r == 1 } { let a: [u8; 2] = [1, 2]
+ clear_one(mut a)
+ a[0] }
+
+// s = "": the last byte
+fn field_last(s: str) -> u8 requires s.len < 9 { s.byte(s.len - 1) }
+
+// x = 7, y = 2
+fn pair_swapped(x: u32, y: u32) -> (u32, u32) requires y > 0 ensures { r => r.0 < y } { (x / y, x % y) }
+
+// a = 0, b = 1
+fn pair_first_only(a: u64, b: u64) -> bool ensures { r => r == (a == 0 && b == 0) } { match (a, b) { (0, _) => true, _ => false } }
+
+// t = (1, 0)
+fn pair_ordered(t: (u8, u8)) -> u8 ensures { r => r == t.0 } { let (a, b) = t
+ b }
+
+// a = 1, b = 0
+fn pair_uncovered(a: u64, b: u64) -> u64 requires a < 2 ensures { r => r == b } { let t = (a, b)
+ t.1 = a
+ t.1 }

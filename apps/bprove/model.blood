@@ -10,7 +10,8 @@ pub struct Unsupported { pub why: str, pub at: u32 }
 /// `yes`/`no` list, as an OR of ANDs, the ways a bool is true and false. A number has `num` set and
 /// `ty` names its type ("" for an untyped literal, which may start with `-`). `kind` is set for the
 /// rest: "str", "list:T", "opt:T", "struct:S", "enum:E", "f64"; their `parts` hold a length, a "#tag"
-/// that says which variant it is, or the fields.
+/// that says which variant it is, or the fields. The array `[T; 4]` is "list:4#T", the tuple `(A, B)` is
+/// "struct:(A)(B)", and "tuple:2" while an item has no type yet.
 pub struct Val { pub num: str = "", pub ty: str = "", pub yes: Vec<Vec<str>> = [], pub no: Vec<Vec<str>> = [], pub unit: bool = false, pub kind: str = "", pub parts: Vec<Bind> = [] }
 
 pub struct Bind { pub name: str, pub val: Val }
@@ -34,7 +35,8 @@ pub struct Finish { pub at: u32, pub options: Vec<Vec<Goal>> }
 pub struct Label { pub name: str, pub text: str, pub tag: str, pub cases: Vec<str> = [] }
 
 /// `assume` is on while reading a clause already known to hold: its arithmetic did not trap.
-/// `loose` names every variable that isn't fixed by the inputs.
+/// `loose` names every variable that isn't fixed by the inputs. `wraps` is on inside the body of an
+/// `@overflow(wrap)` function, never in a contract: Blood keeps those checked.
 pub struct Cx {
     pub goals: Vec<Goal> = []
     pub starts: Vec<Goal> = []
@@ -44,6 +46,7 @@ pub struct Cx {
     pub labels: Vec<Label> = []
     pub next: u64 = 0
     pub assume: bool = false
+    pub wraps: bool = false
     pub inputs: bool = false
 }
 
@@ -79,6 +82,18 @@ pub fn is_num(v: Val) -> bool { v.kind.is_empty() && !v.num.is_empty() }
 pub fn is_bool(v: Val) -> bool { !v.unit && v.kind.is_empty() && v.num.is_empty() }
 pub fn is_float(v: Val) -> bool { v.kind == "f64" || v.kind == "f32" || v.kind == "float" }
 pub fn is_enum(tag: str) -> bool { tag.starts_with("enum:") || tag.starts_with("opt:") }
+
+/// The written length of the array type `kind` ("" for a Vec or slice, whose length can vary), and its item type.
+pub fn list_parts(kind: str) -> (str, str) {
+    let n: u64 = 5
+    while n < kind.len() && kind.byte(n) >= '0' && kind.byte(n) <= '9' { n += 1 }
+    if n < kind.len() && kind.byte(n) == '#' { return (kind[5..n].clone(), kind[n + 1..kind.len()].clone()) }
+    ("", kind[5..kind.len()].clone())
+}
+
+/// Whether `tag` says all there is to say about a type.
+pub fn settled(tag: str) -> bool { !(tag.is_empty() || tag == "float" || tag == "list:?" || tag.starts_with("variant:") || tag.starts_with("tuple:")) }
+
 pub fn text(len: str) -> Val { sized("str", len) }
 pub fn sized(kind: str, len: str) -> Val { Val { kind: kind.clone(), parts: [Bind { name: "len", val: number(len, "u64") }] } }
 pub fn nothing() -> Val { Val { unit: true } }
@@ -146,6 +161,7 @@ pub fn fresh(tree: blood.Surface, mut cx: Cx, mut st: State, tag: str, label: st
         // Nothing is tracked, but a goal that rests on it must count as loose.
         return Val { kind: tag.clone() }
     }
+    if tag.starts_with("list:") && !list_parts(tag).0.is_empty() { return sized(tag, list_parts(tag).0) }
     if tag == "str" || tag.starts_with("list:") {
         let n = fresh(tree, mut cx, mut st, "u64", "$label.len()")?
         return Val { kind: tag.clone(), parts: [Bind { name: "len", val: move n }] }
@@ -214,6 +230,16 @@ priv fn declared(tree: blood.Surface, name: str) -> Option<u64> {
 
 /// Each field of the struct `tag` names, with its type.
 pub fn struct_fields(tree: blood.Surface, tag: str, at: u32) -> Vec<(str, str)> fails { Unsupported } {
+    if tag.starts_with("struct:(") {
+        let items: Vec<(str, str)> = []
+        let open: u64 = 0
+        let from: u64 = 0
+        for i in 7..tag.len() {
+            if tag.byte(i) == '(' { open += 1; if open == 1 { from = i + 1 } }
+            if tag.byte(i) == ')' { open -= 1; if open == 0 { items.push(("${items.len()}", tag[from..i].clone())) } }
+        }
+        return items
+    }
     let name = tag.replace("struct:", "")
     let .Some(i) = declared(tree, name) else { fail no(at, "type $name is not declared in this file") }
     if !tree.items[i].generics.is_empty() { fail no(at, "generic type $name is not modelled") }
@@ -255,6 +281,12 @@ pub fn tag_for(tree: blood.Surface, id: blood.SurfaceTyId) -> str fails { Unsupp
     match t.kind {
         .View { elem } => tag_for(tree, elem)?,
         .Slice { elem } => "list:${tag_for(tree, elem)?}",
+        .Array { elem, len } => "list:$len#${tag_for(tree, elem)?}",
+        .Tuple { items } => {
+            let tag = "struct:"
+            for i in items { tag.push("(${tag_for(tree, i)?})") }
+            tag
+        }
         .Path { name, args } => {
             if declared(tree, name) is .Some(i) {
                 if !args.is_empty() { fail no(at, "generic type $name is not modelled") }
@@ -282,10 +314,25 @@ pub fn coerce(tree: blood.Surface, mut cx: Cx, st: State, v: Val, tag: str, at: 
     if tag == "f64" || tag == "f32" {
         if v.kind == "float" || (is_num(v) && v.ty.is_empty()) { return (st.clone(), Val { kind: tag.clone() }) }
     }
-    if tag.starts_with("list:") && v.kind == "list:?" {
+    if tag.starts_with("list:") && v.kind.starts_with("list:") {
+        let (long, item) = list_parts(tag)
+        let had = list_parts(v.kind).1
+        if (had != item && had != "?") || (!long.is_empty() && v.parts[0].val.num != long) { fail no(at, "expected $tag here") }
         let r = v.clone()
         r.kind = tag.clone()
         return (st.clone(), move r)
+    }
+    if tag.starts_with("struct:(") && v.kind.starts_with("tuple:") {
+        let want = struct_fields(tree, tag, at)?
+        if want.len() != v.parts.len() { fail no(at, "expected $tag here") }
+        let s = st.clone()
+        let r = Val { kind: tag.clone() }
+        for k in 0..want.len() {
+            let (s2, x) = coerce(tree, mut cx, s, v.parts[k].val, want[k].1, at)?
+            s = move s2
+            r.parts.push(Bind { name: want[k].0.clone(), val: move x })
+        }
+        return (move s, move r)
     }
     if is_enum(tag) && v.kind.starts_with("variant:") {
         let name = v.kind.replace("variant:", "")
@@ -340,6 +387,13 @@ priv fn split(mut cx: Cx, mut st: State, x: str, y: str, ty: str) -> (str, str) 
     (q.num.clone(), r.num.clone())
 }
 
+/// What is left of `x`, a number not below zero, when only the bits of `ty` are kept.
+priv fn wrapped(mut cx: Cx, st: State, x: str, ty: str) -> (State, Val) {
+    let s = st.clone()
+    let (_, r) = split(mut cx, mut s, x, "(${ceil(ty) ?? "0"} + 1)", ty)
+    (move s, number(r, ty))
+}
+
 pub fn arith(tree: blood.Surface, op: std.meta.BinOp, a0: Val, b0: Val, mut cx: Cx, st0: State, at: u32) -> Vec<(State, Val)> fails { Unsupported } {
     if is_float(a0) || is_float(b0) {
         // Rounding is not modelled, so the result is simply unknown.
@@ -350,7 +404,8 @@ pub fn arith(tree: blood.Surface, op: std.meta.BinOp, a0: Val, b0: Val, mut cx: 
     if op is .Shl || op is .Shr {
         if !is_num(a0) || !is_num(b0) || a0.ty.is_empty() || !shift_of(b0.ty).is_empty() || b0.num.starts_with("-") { fail no(at, "this shift is not modelled") }
         let bits = if a0.ty.ends_with("8") { "8" } else if a0.ty.ends_with("16") { "16" } else if a0.ty.ends_with("32") { "32" } else { "64" }
-        let s = must(mut cx, st0, "$bits ≤ ${b0.num}", "${b0.num} < $bits", "shift is smaller than the number of bits", at)
+        // Wrapping keeps the low bits of a count that is too big, so the result still never grows.
+        let s = if cx.wraps { st0.clone() } else { must(mut cx, st0, "$bits ≤ ${b0.num}", "${b0.num} < $bits", "shift is smaller than the number of bits", at) }
         let r = fresh(tree, mut cx, mut s, a0.ty, "")?
         if op is .Shr && shift_of(a0.ty).is_empty() { s.hyps.push("${r.num} ≤ ${a0.num}") }
         return [(move s, move r)]
@@ -370,6 +425,10 @@ pub fn arith(tree: blood.Surface, op: std.meta.BinOp, a0: Val, b0: Val, mut cx: 
             if !signed && op is .BitOr { s.hyps.push("$x ≤ ${r.num}"); s.hyps.push("$y ≤ ${r.num}") }
             [(move s, move r)]
         }
+        // A signed number is stored `half` too high: put that back, plus one full turn where it could go below zero.
+        .Add if cx.wraps => [wrapped(mut cx, st, if signed { "(($x + $y) + $half)" } else { "($x + $y)" }, ty)],
+        .Sub if cx.wraps => [wrapped(mut cx, st, if signed { "((($x + $half) + ($top + 1)) - $y)" } else { "(($x + ($top + 1)) - $y)" }, ty)],
+        .Mul if cx.wraps && !signed => [wrapped(mut cx, st, "($x * $y)", ty)],
         .Add => {
             if !signed { return [(must(mut cx, st, "$top < ($x + $y)", "($x + $y) ≤ $top", "`+` does not overflow", at), number("($x + $y)", ty))] }
             let s = must(mut cx, st, "($x + $y) < $half", "$half ≤ ($x + $y)", "`+` does not overflow", at)
@@ -387,6 +446,14 @@ pub fn arith(tree: blood.Surface, op: std.meta.BinOp, a0: Val, b0: Val, mut cx: 
             // With x = a + H and y = b + H: a*b + H + H*(x + y) = x*y + H*H + H.
             let low = "($half * ($x + $y))"
             let high = "((($x * $y) + ($half * $half)) + $half)"
+            if cx.wraps {
+                // H*H is a whole number of turns, and no product is further below zero.
+                let w = st.clone()
+                let turns = derived(mut cx, mut w, ty)
+                let r = derived(mut cx, mut w, ty)
+                w.hyps.push(same("((($top + 1) * ${turns.num}) + ${r.num}) + $low", "$high + ($half * $half)"))
+                return [(move w, move r)]
+            }
             let s = must(mut cx, st, "$high < $low", "$low ≤ $high", "`*` does not overflow", at)
             let s2 = must(mut cx, s, "($top + $low) < $high", "$high ≤ ($top + $low)", "`*` does not overflow", at)
             let p = derived(mut cx, mut s2, ty)
@@ -433,6 +500,7 @@ pub fn negate(tree: blood.Surface, mut cx: Cx, st: State, v: Val, at: u32) -> (S
     }
     let half = shift_of(v.ty)
     if half.is_empty() { fail no(at, "`-` on an unsigned number") }
+    if cx.wraps { return wrapped(mut cx, st, "(($half + $half) - ${v.num})", v.ty) }
     (must(mut cx, st, "${v.num} < 1", "1 ≤ ${v.num}", "`-` does not overflow", at), number("(($half + $half) - ${v.num})", v.ty))
 }
 
@@ -493,6 +561,13 @@ pub fn compare(tree: blood.Surface, op: std.meta.BinOp, a0: Val, b0: Val, mut cx
     (move s, move v)
 }
 
+/// Whether the number written `digits` is at most `limit`; neither has leading zeros.
+priv fn within(digits: str, limit: str) -> bool {
+    if digits.len() != limit.len() { return digits.len() < limit.len() }
+    for i in 0..digits.len() { if digits.byte(i) != limit.byte(i) { return digits.byte(i) < limit.byte(i) } }
+    true
+}
+
 pub fn literal(spelling: str, at: u32) -> Val fails { Unsupported } {
     if spelling == "true" { return boolean(true) }
     if spelling == "false" { return boolean(false) }
@@ -501,16 +576,23 @@ pub fn literal(spelling: str, at: u32) -> Val fails { Unsupported } {
     if n == 3 && spelling.byte(0) == 39 && spelling.byte(2) == 39 { return number("${spelling.byte(1)}", "") }
     let sign = if spelling.starts_with("-") { "-" } else { "" }
     let digits = ""
+    let suffix = ""
     let dots: u64 = 0
     for i in sign.len()..n {
         let b = spelling.byte(i)
+        if b >= 'a' && b <= 'z' && !digits.is_empty() { suffix = spelling[i..n].clone(); break }
         if b == '_' { continue }
         if b == '.' { dots += 1; continue }
         if b < '0' || b > '9' { fail no(at, "literal $spelling is not modelled") }
         digits.push(spelling[i..i + 1])
     }
-    if dots == 1 && !digits.is_empty() { return Val { kind: "float" } }
+    if (suffix == "f64" || suffix == "f32") && dots <= 1 { return Val { kind: move suffix } }
+    if dots == 1 && suffix.is_empty() && !digits.is_empty() { return Val { kind: "float" } }
     // A leading zero would be a second spelling of the same number; keep one.
     if dots > 0 || digits.is_empty() || (digits.len() > 1 && digits.byte(0) == '0') { fail no(at, "literal $spelling is not modelled") }
-    number("$sign$digits", "")
+    if suffix.is_empty() { return number("$sign$digits", "") }
+    let half = shift_of(suffix)
+    let .Some(top) = ceil(suffix) else { fail no(at, "literal $spelling is not modelled") }
+    if !within(digits, if half.is_empty() { top } else { half }) || (digits == half && sign.is_empty()) || (half.is_empty() && !sign.is_empty()) { fail no(at, "literal $spelling is out of range") }
+    number(if half.is_empty() { digits.clone() } else if sign.is_empty() { "($half + $digits)" } else { "($half - $digits)" }, suffix)
 }
