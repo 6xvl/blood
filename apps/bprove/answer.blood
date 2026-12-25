@@ -1,0 +1,105 @@
+/// Turns AnTT's "it fails at these values" into an input to show, after checking it exactly.
+namespace bprove
+
+/// Values AnTT suggested: `v0` = 255, `v1` = `3`.
+pub fn suggested(said: str) -> Vec<(str, std.bigint.BigInt)> {
+    let out: Vec<(str, std.bigint.BigInt)> = []
+    let bits = said.replace("\n", " ").split("`")
+    for i in 0..bits.len() {
+        let name = bits[i]
+        if name.len() < 2 || name.byte(0) != 'v' || i + 1 >= bits.len() { continue }
+        let after = bits[i + 1].trim()
+        if !after.starts_with("=") { continue }
+        let digits = if after == "=" && i + 2 < bits.len() { bits[i + 2].clone() } else { leading_digits(after[1..after.len()].trim()) }
+        let known = false
+        for o in out { if o.0 == name { known = true } }
+        if known { continue }
+        let n = std.bigint.BigInt.parse(digits) catch { std.Malformed { .. } => continue, }
+        out.push((name.clone(), move n))
+    }
+    out
+}
+
+priv fn leading_digits(s: str) -> str {
+    let n: u64 = 0
+    while n < s.len() && s.byte(n) >= '0' && s.byte(n) <= '9' { n += 1 }
+    s[0..n].clone()
+}
+
+struct Reader { src: str, pos: u64, vals: Vec<(str, std.bigint.BigInt)> }
+
+priv fn skip(mut r: Reader) { while r.pos < r.src.len() && r.src.byte(r.pos) == ' ' { r.pos += 1 } }
+
+/// Natural arithmetic as AnTT does it: `-` stops at 0. Every operation comes in its own brackets.
+priv fn term(mut r: Reader) -> std.bigint.BigInt fails { std.Malformed } {
+    skip(mut r)
+    if r.pos >= r.src.len() { fail std.Malformed { at: 0 } }
+    if r.src.byte(r.pos) == '(' {
+        r.pos += 1
+        let v = sum(mut r)?
+        skip(mut r)
+        if r.pos >= r.src.len() || r.src.byte(r.pos) != ')' { fail std.Malformed { at: 0 } }
+        r.pos += 1
+        return v
+    }
+    let start = r.pos
+    while r.pos < r.src.len() && ((r.src.byte(r.pos) >= '0' && r.src.byte(r.pos) <= '9') || r.src.byte(r.pos) == 'v') { r.pos += 1 }
+    let word = r.src[start..r.pos].clone()
+    if word.starts_with("v") {
+        for v in r.vals { if v.0 == word { return v.1.clone() } }
+        return std.bigint.BigInt.zero()
+    }
+    std.bigint.BigInt.parse(word)?
+}
+
+priv fn sum(mut r: Reader) -> std.bigint.BigInt fails { std.Malformed } {
+    let v = term(mut r)?
+    while true {
+        skip(mut r)
+        if r.pos >= r.src.len() { return v }
+        let op = r.src.byte(r.pos)
+        if op != '+' && op != '-' && op != '*' { return v }
+        r.pos += 1
+        let w = term(mut r)?
+        if op == '+' { v = v.add(w) } else if op == '*' { v = v.mul(w) } else { v = v.sub(w); if v.is_neg() { v = std.bigint.BigInt.zero() } }
+    }
+    v
+}
+
+/// Whether `fact` is true at `vals`. Unnamed variables are 0.
+pub fn holds(fact: str, vals: Vec<(str, std.bigint.BigInt)>) -> bool fails { std.Malformed } {
+    if fact.starts_with("◌≡◌ {A = ℕ} ") {
+        let r = Reader { src: fact.replace("◌≡◌ {A = ℕ} ", ""), pos: 0, vals: vals.clone() }
+        let a = term(mut r)?
+        return a == term(mut r)?
+    }
+    let strict = !fact.contains("≤")
+    let sides = fact.replace("≤", "<").split("<")
+    if sides.len() != 2 { fail std.Malformed { at: 0 } }
+    let l = Reader { src: sides[0].clone(), pos: 0, vals: vals.clone() }
+    let r = Reader { src: sides[1].clone(), pos: 0, vals: vals.clone() }
+    let a = sum(mut l)?
+    let b = sum(mut r)?
+    if strict { a < b } else { a <= b }
+}
+
+/// The input that breaks `g`, as text, when `said` holds one that really does. None when a value the
+/// inputs don't fix is involved: then the values may never happen.
+pub fn breaking_input(g: Goal, cx: Cx, said: str) -> Option<str> {
+    for v in g.vars { if cx.loose.contains(v) { return .None } }
+    let vals = suggested(said)
+    for h in g.hyps { if !(holds(h, vals) catch { std.Malformed { .. } => false, }) { return .None } }
+    let shown: Vec<str> = []
+    for l in cx.labels {
+        if !g.vars.contains(l.name) { continue }
+        let n = std.bigint.BigInt.zero()
+        for v in vals { if v.0 == l.name { n = v.1.clone() } }
+        let half = shift_of(l.tag)
+        let word = n.to_str()
+        if !half.is_empty() { word = n.sub(std.bigint.BigInt.parse(half) catch { std.Malformed { .. } => return .None, }).to_str() }
+        if l.tag == "bool" { word = if n.is_zero() { "false" } else { "true" } }
+        for i in 0..l.cases.len() { if word == "$i" { word = ".${l.cases[i]}"; break } }
+        shown.push("${l.text} = $word")
+    }
+    .Some(std.text.join(shown, ", "))
+}

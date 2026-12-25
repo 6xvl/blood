@@ -1,0 +1,342 @@
+/// usage: bprove WORKDIR FILE.blood..     WORKDIR is an AnTT project; $ANTT names the checker
+///
+/// Exit status: 0 when every contract is proved, 1 when one isn't, 2 when it could not run.
+namespace bprove
+
+pub struct Report {
+    pub name: str
+    pub line: u64
+    pub goals: u64 = 0
+    pub calls: Vec<str> = []
+    pub skipped: str = ""
+    pub impossible: bool = false
+    pub endless: str = ""
+    pub broken: Vec<str> = []
+}
+
+pub struct Tally { pub proved: u64 = 0, pub total: u64 = 0, pub skipped: u64 = 0, pub refuted: u64 = 0 }
+
+/// How to reach AnTT, and which build of it: a saved proof counts only for the same build.
+/// `ledger` is the text of the proofs file, `proofs` the same as a set.
+pub struct Checker { pub antt: str, pub dir: str, pub build: str, pub ledger: str = "", pub proofs: Set<str> = Set.new() }
+
+pub fn line_at(src: str, at: u32) -> u64 {
+    let n: u64 = 1
+    let end = std.num.min(at.to_u64(), src.len())
+    for i in 0..end { if src.byte(i) == '\n' { n += 1 } }
+    n
+}
+
+/// One theorem: the hypotheses contradict each other.
+pub fn theorem(name: str, g: Goal, by: str) -> str {
+    let sig = "$name : "
+    if !g.vars.is_empty() { sig.push("(${std.text.join(g.vars, " ")} : ℕ) → ") }
+    for h in g.hyps { sig.push("$h → ") }
+    sig.push("⊥\n$name")
+    for v in g.vars { sig.push(" $v") }
+    for i in 0..g.hyps.len() { sig.push(" h$i") }
+    sig.push(" = $by\n")
+    sig
+}
+
+pub const BOTH: str = "first_of (omega, grind)"
+
+pub const HEADER: str = "from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌-◌, ◌<◌, ◌≤◌\nfrom std.Path use ◌≡◌\n\n"
+
+/// "" when AnTT accepts this text, else what it said. Only exit status 0 counts.
+fn check(c: Checker, text: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.write_text("${c.dir}/src/Lib.antt", "$HEADER$text")?
+    let cmd = std.sys.command(c.antt)
+    cmd.args = ["check", "--no-cache", "src"]
+    cmd.cwd = c.dir.clone()
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        ""
+    } catch {
+        std.sys.Nonzero { output } => "refused ${output.stdout}\n${output.stderr}",
+        _ => ?,
+    }
+}
+
+/// Goals per AnTT run: starting it costs far more than one more goal.
+pub const BATCH: u64 = 400
+
+/// Names a goal in the ledger of proofs: its full text, the rules it uses and the AnTT build.
+priv fn seal(c: Checker, g: Goal) -> str {
+    let h = std.hash.Blake3.new()
+    h.update(std.bytes.of_str("-- ${c.build}\n$HEADER${theorem("vc", g, BOTH)}"))
+    let name = ""
+    for b in h.finish() { name.push("$b-") }
+    name
+}
+
+/// What AnTT said about theorem `name` in `said`, "" when it wasn't refused.
+pub fn said_of(said: str, name: str) -> str {
+    let mark = "in `$name`:"
+    for part in said.split("src/Lib.antt:") { if part.contains(mark) { return part.clone() } }
+    ""
+}
+
+/// Which of `goals` are impossible. A refusal only drops goals from the next run: a goal counts as
+/// proved when a run holding it had nothing refused.
+fn decide(mut c: Checker, goals: Vec<Goal>) -> Vec<bool> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let ok: Vec<bool> = []
+    let seals: Vec<str> = []
+    let open: Vec<u64> = []
+    for i in 0..goals.len() {
+        seals.push(seal(c, goals[i]))
+        ok.push(c.proofs.contains(seals[i]))
+        if !ok[i] { open.push(i) }
+    }
+    let from: u64 = 0
+    let fresh_proofs = false
+    while from < open.len() {
+        let end = std.num.min(from + BATCH, open.len())
+        let left: Vec<u64> = []
+        for k in from..end { left.push(open[k]) }
+        from = end
+        while !left.is_empty() {
+            let text = ""
+            for i in left { text.push(theorem("g$i", goals[i], BOTH)) }
+            let said = check(c, text)?
+            if said.is_empty() {
+                for i in left {
+                    ok[i] = true
+                    let _ = c.proofs.insert(seals[i].clone())
+                    c.ledger.push("${seals[i]}\n")
+                }
+                fresh_proofs = true
+                break
+            }
+            let rest: Vec<u64> = []
+            for i in left { if said_of(said, "g$i").is_empty() { rest.push(i) } }
+            if rest.len() == left.len() {
+                // Refused without naming a goal: split, so that one odd goal can't hide the others.
+                if left.len() == 1 { break }
+                for i in left { ok[i] = decide(mut c, [goals[i].clone()])?[0] }
+                break
+            }
+            left = move rest
+        }
+    }
+    if fresh_proofs { std.sys.write_text("${c.dir}/proved", c.ledger)? }
+    ok
+}
+
+/// What AnTT says against each of `goals` when asked with `by` alone.
+fn objections(c: Checker, goals: Vec<Goal>, by: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    while from < goals.len() {
+        let end = std.num.min(from + BATCH, goals.len())
+        let text = ""
+        for i in from..end { text.push(theorem("g$i", goals[i], by)) }
+        let said = check(c, text)?
+        for i in from..end { out.push(said_of(said, "g$i")) }
+        from = end
+    }
+    out
+}
+
+pub fn has_contract(item: blood.SurfaceItem) -> bool { item.kind is .Fn && !item.contracts.is_empty() }
+
+/// Functions that can reach themselves through calls: a contract may hold only because they never return.
+priv fn circular(reports: Vec<Report>, name: str) -> bool {
+    let seen: Vec<str> = []
+    let todo: Vec<str> = [name.clone()]
+    let k: u64 = 0
+    while k < todo.len() {
+        for r in reports {
+            if r.name != todo[k] { continue }
+            for c in r.calls {
+                if c == name { return true }
+                if !seen.contains(c) { seen.push(c.clone()); todo.push(c.clone()) }
+            }
+        }
+        k += 1
+    }
+    false
+}
+
+/// Everyone in `from`, plus everyone who calls them, directly or not.
+priv fn spread(reports: Vec<Report>, from: Vec<str>) -> Vec<str> {
+    let out = from.clone()
+    let grew = true
+    while grew {
+        grew = false
+        for r in reports {
+            if out.contains(r.name) { continue }
+            for c in r.calls { if out.contains(c) && !out.contains(r.name) { out.push(r.name.clone()); grew = true } }
+        }
+    }
+    out
+}
+
+/// One function read, and where its goals sit in the file's list.
+struct Reading { rep: Report, cx: Cx, starts: u64 = 0, goals: u64 = 0, finishes: u64 = 0 }
+
+fn read(src: str, tree: blood.Surface, item: blood.SurfaceItem) -> Reading {
+    let rep = Report { name: item.name.clone(), line: line_at(src, item.name_span.lo) }
+    try {
+        let cx = goals_of(tree, item)?
+        rep.goals = cx.goals.len()
+        rep.calls = cx.calls.clone()
+        if item.contracts.is_empty() { cx.starts = [] }
+        Reading { rep, cx: move cx }
+    } catch {
+        Unsupported { why, at } => {
+            rep.skipped = "line ${line_at(src, at)}: $why"
+            Reading { rep, cx: Cx {} }
+        },
+    }
+}
+
+/// Fill in every report, asking AnTT about the whole file at once.
+fn examine(mut c: Checker, src: str, tree: blood.Surface, mut all: Vec<Reading>) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let goals: Vec<Goal> = []
+    for k in 0..all.len() {
+        all[k].starts = goals.len()
+        for g in all[k].cx.starts { goals.push(g.clone()) }
+        all[k].goals = goals.len()
+        for g in all[k].cx.goals { goals.push(g.clone()) }
+        all[k].finishes = goals.len()
+        for f in all[k].cx.finishes { for o in f.options { for g in o { goals.push(g.clone()) } } }
+    }
+    let ok = decide(mut c, goals)?
+    // The goals that broke, and what each prover says against them.
+    let bad: Vec<Goal> = []
+    for r in all { for i in 0..r.cx.goals.len() { if !ok[r.goals + i] { bad.push(r.cx.goals[i].clone()) } } }
+    let by_omega = objections(c, bad, "omega")?
+    let by_grind = objections(c, bad, "grind")?
+    let b: u64 = 0
+    for k in 0..all.len() {
+        let r = all[k].clone()
+        if !r.rep.skipped.is_empty() { continue }
+        let contracted = find_fn(tree, r.rep.name) is .Some(i) && has_contract(tree.items[i])
+        let every = contracted
+        for i in 0..r.cx.starts.len() { if !ok[r.starts + i] { every = false } }
+        all[k].rep.impossible = every
+        for i in 0..r.cx.goals.len() {
+            if ok[r.goals + i] { continue }
+            let g = r.cx.goals[i].clone()
+            let place = "line ${line_at(src, g.at)}: ${g.what}"
+            let line = place.clone()
+            for said in [by_omega[b].clone(), by_grind[b].clone()] {
+                if breaking_input(g, r.cx, said) is .Some(input) {
+                    line = if input.is_empty() { "BROKEN $place" } else { "BROKEN $place, when $input" }
+                    break
+                }
+            }
+            b += 1
+            let known = false
+            for x in all[k].rep.broken { if x.contains(place) { known = true } }
+            if !known { all[k].rep.broken.push(move line) }
+        }
+        let at = r.finishes
+        for f in r.cx.finishes {
+            let ends = false
+            for o in f.options {
+                let whole = true
+                for i in 0..o.len() { if !ok[at + i] { whole = false } }
+                at += o.len()
+                if whole { ends = true }
+            }
+            if !ends { all[k].rep.endless = "line ${line_at(src, f.at)}: this loop may never end" }
+        }
+    }
+}
+
+fn prove_file(mut c: Checker, path: str, mut tally: Tally) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let src = std.sys.Fs.read_text(path)?
+    let tree = try { blood.parse(src)? } catch {
+        blood.Rejected { .. } => {
+            std.sys.Stdio.write_out("$path: does not parse; run `blood check` first\n")?
+            tally.total += 1
+            return
+        },
+    }
+    let all: Vec<Reading> = []
+    // Contracted functions first, then whatever they call.
+    let todo: Vec<str> = []
+    for it in tree.items { if has_contract(it) && !todo.contains(it.name) { todo.push(it.name.clone()) } }
+    let members: Vec<str> = []
+    for m in tree.members { if !m.contracts.is_empty() { members.push(m.name.clone()) } }
+    if todo.is_empty() && members.is_empty() { return }
+    std.sys.Stdio.write_out("$path\n")?
+    for m in members {
+        tally.total += 1
+        tally.skipped += 1
+        std.sys.Stdio.write_out("  UNSUPPORTED  $m\n               contracts inside an impl or trait are not modelled\n")?
+    }
+    let k: u64 = 0
+    while k < todo.len() {
+        let name = todo[k].clone()
+        k += 1
+        if find_fn(tree, name) is .Some(i) {
+            let one = read(src, tree, tree.items[i])
+            for x in one.rep.calls { if !todo.contains(x) { todo.push(x.clone()) } }
+            all.push(move one)
+        } else { all.push(Reading { rep: Report { name: name.clone(), line: 0, skipped: "two functions share this name" }, cx: Cx {} }) }
+    }
+    examine(mut c, src, tree, mut all)?
+    let reports: Vec<Report> = []
+    for r in all { reports.push(r.rep.clone()) }
+    let weak: Vec<str> = []
+    let endless: Vec<str> = []
+    for r in reports {
+        if !r.skipped.is_empty() || !r.broken.is_empty() || r.impossible { weak.push(r.name.clone()) }
+        if !r.endless.is_empty() || circular(reports, r.name) { endless.push(r.name.clone()) }
+    }
+    // A proof leans on the contracts of what it calls, so weakness spreads to callers.
+    weak = spread(reports, weak)
+    endless = spread(reports, endless)
+    for r in reports {
+        let head = "${r.name} (line ${r.line})"
+        let refuted = false
+        for b in r.broken { if b.starts_with("BROKEN") { refuted = true } }
+        tally.total += 1
+        if !r.skipped.is_empty() {
+            tally.skipped += 1
+            std.sys.Stdio.write_out("  UNSUPPORTED  $head\n               ${r.skipped}\n")?
+        } else if r.impossible {
+            std.sys.Stdio.write_out("  IMPOSSIBLE   $head: no input meets its `requires`, so nothing is proved\n")?
+        } else if !r.broken.is_empty() {
+            if refuted { tally.refuted += 1 }
+            std.sys.Stdio.write_out(if refuted { "  BROKEN       $head\n" } else { "  NOT PROVED   $head\n" })?
+            for b in r.broken { std.sys.Stdio.write_out("               ${b.replace("BROKEN ", "")}\n")? }
+        } else if weak.contains(r.name) {
+            std.sys.Stdio.write_out("  CONDITIONAL  $head: ${r.goals} checks proved, but it calls something unproved\n")?
+        } else if endless.contains(r.name) {
+            let why = if !r.endless.is_empty() { r.endless.clone() } else { "it, or something it calls, may never return" }
+            std.sys.Stdio.write_out("  IF IT ENDS   $head: ${r.goals} checks proved, but $why\n")?
+        } else {
+            tally.proved += 1
+            std.sys.Stdio.write_out("  PROVED       $head: ${r.goals} checks\n")?
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.sys.Nonzero } {
+    let a = std.os.args()
+    if a.len() < 2 {
+        std.sys.Stdio.write_out("usage: bprove WORKDIR FILE.blood..\n")?
+        return 2
+    }
+    let antt = std.sys.Env.var("ANTT") ?? "antt"
+    let ask = std.sys.command(antt)
+    ask.args = ["--version"]
+    let c = Checker { antt: antt.clone(), dir: a[0].clone(), build: std.sys.Process.run(ask)?.stdout.trim().clone() }
+    std.sys.Fs.make_dir_all("${a[0]}/src")?
+    c.ledger = std.sys.Fs.read_text("${a[0]}/proved") ?? ""
+    for line in c.ledger.split("\n") { let _ = c.proofs.insert(line.clone()) }
+    // A checker that accepts a false statement, or can't run at all, must not produce verdicts.
+    if !check(c, "ok : (a b : ℕ) → a ≤ b → b < a → ⊥\nok a b h0 h1 = $BOTH\n")?.is_empty()
+        || check(c, "bad : (a b : ℕ) → a ≤ b → ⊥\nbad a b h0 = $BOTH\n")?.is_empty() {
+        std.sys.Stdio.write_out("AnTT self-test failed: no verdicts\n")?
+        return 2
+    }
+    let tally = Tally {}
+    for i in 1..a.len() { prove_file(mut c, a[i], mut tally)? }
+    std.sys.Stdio.write_out("${tally.proved} of ${tally.total} proved, ${tally.refuted} broken, ${tally.skipped} not supported\n")?
+    if tally.proved == tally.total { 0 } else { 1 }
+}

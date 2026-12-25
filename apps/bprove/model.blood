@@ -1,0 +1,516 @@
+/// What the prover knows about a value, and the arithmetic on it.
+///
+/// Every number is an AnTT natural. An `i8`..`i64` is stored shifted up by half its range, so -128 is
+/// 0 and order stays plain `<`. Whatever isn't modelled fails `Unsupported`, or becomes an unknown
+/// ("loose") value that can be anything: neither can turn a false contract into a proved one.
+namespace bprove
+
+pub struct Unsupported { pub why: str, pub at: u32 }
+
+/// `yes`/`no` list, as an OR of ANDs, the ways a bool is true and false. A number has `num` set and
+/// `ty` names its type ("" for an untyped literal, which may start with `-`). `kind` is set for the
+/// rest: "str", "list:T", "opt:T", "struct:S", "enum:E", "f64"; their `parts` hold a length, a "#tag"
+/// that says which variant it is, or the fields.
+pub struct Val { pub num: str = "", pub ty: str = "", pub yes: Vec<Vec<str>> = [], pub no: Vec<Vec<str>> = [], pub unit: bool = false, pub kind: str = "", pub parts: Vec<Bind> = [] }
+
+pub struct Bind { pub name: str, pub val: Val }
+
+pub struct State { pub vars: Vec<str> = [], pub hyps: Vec<str> = [], pub env: Vec<Bind> = [] }
+
+/// `Raw` is a failing call before `?` or `??` has seen it; `Fail` has left the function.
+@derive(Eq, Copy)
+pub enum Jump { Return, Break, Next, Raw, Fail }
+
+/// One way an expression can finish. `jump` matters only when `done`.
+pub struct Out { pub st: State, pub val: Val, pub done: bool = false, pub jump: Jump = .Return }
+
+/// `hyps` over `vars` must be contradictory; `what` says which rule breaks when they aren't.
+pub struct Goal { pub what: str, pub at: u32, pub vars: Vec<str>, pub hyps: Vec<str> }
+
+/// A `while` ends if, for one of `options`, every goal holds: that distance shrinks each round.
+pub struct Finish { pub at: u32, pub options: Vec<Vec<Goal>> }
+
+/// How to print the input behind variable `name`.
+pub struct Label { pub name: str, pub text: str, pub tag: str, pub cases: Vec<str> = [] }
+
+/// `assume` is on while reading a clause already known to hold: its arithmetic did not trap.
+/// `loose` names every variable that isn't fixed by the inputs.
+pub struct Cx {
+    pub goals: Vec<Goal> = []
+    pub starts: Vec<Goal> = []
+    pub finishes: Vec<Finish> = []
+    pub calls: Vec<str> = []
+    pub loose: Vec<str> = []
+    pub labels: Vec<Label> = []
+    pub next: u64 = 0
+    pub assume: bool = false
+    pub inputs: bool = false
+}
+
+pub struct Variant { pub name: str, pub fields: Vec<(str, str)> }
+
+pub fn no(at: u32, why: str) -> Unsupported { Unsupported { why: why.clone(), at } }
+
+/// The largest stored number of type `ty`.
+pub fn ceil(ty: str) -> Option<str> {
+    if ty == "u8" || ty == "i8" { return .Some("255") }
+    if ty == "u16" || ty == "i16" { return .Some("65535") }
+    if ty == "u32" || ty == "i32" { return .Some("4294967295") }
+    if ty == "u64" || ty == "i64" { return .Some("18446744073709551615") }
+    .None
+}
+
+/// What a signed type's numbers are shifted by; "" for an unsigned one.
+pub fn shift_of(ty: str) -> str {
+    if ty == "i8" { return "128" }
+    if ty == "i16" { return "32768" }
+    if ty == "i32" { return "2147483648" }
+    if ty == "i64" { return "9223372036854775808" }
+    ""
+}
+
+pub fn boolean(b: bool) -> Val {
+    let every: Vec<Vec<str>> = [[]]
+    if b { Val { yes: move every } } else { Val { no: move every } }
+}
+
+pub fn number(num: str, ty: str) -> Val { Val { num: num.clone(), ty: ty.clone() } }
+pub fn is_num(v: Val) -> bool { v.kind.is_empty() && !v.num.is_empty() }
+pub fn is_bool(v: Val) -> bool { !v.unit && v.kind.is_empty() && v.num.is_empty() }
+pub fn is_float(v: Val) -> bool { v.kind == "f64" || v.kind == "f32" || v.kind == "float" }
+pub fn is_enum(tag: str) -> bool { tag.starts_with("enum:") || tag.starts_with("opt:") }
+pub fn text(len: str) -> Val { sized("str", len) }
+pub fn sized(kind: str, len: str) -> Val { Val { kind: kind.clone(), parts: [Bind { name: "len", val: number(len, "u64") }] } }
+pub fn nothing() -> Val { Val { unit: true } }
+
+/// The type is written out: AnTT cannot tell which numbers `2 ≡ 0` is about.
+pub fn same(x: str, y: str) -> str { "◌≡◌ {A = ℕ} ($x) ($y)" }
+
+pub fn with_all(st: State, atoms: Vec<str>) -> State {
+    let s = st.clone()
+    for a in atoms { s.hyps.push(a.clone()) }
+    s
+}
+
+pub fn with_one(st: State, atom: str) -> State { with_all(st, [atom.clone()]) }
+
+pub fn goal(what: str, at: u32, st: State) -> Goal { Goal { what: what.clone(), at, vars: st.vars.clone(), hyps: st.hyps.clone() } }
+
+/// Require that `bad` cannot happen, or take it as known while assuming.
+pub fn must(mut cx: Cx, st: State, bad: str, good: str, what: str, at: u32) -> State {
+    if !cx.assume { cx.goals.push(goal(what, at, with_one(st, bad))) }
+    with_one(st, good)
+}
+
+/// Every way `v` is false must be impossible.
+pub fn must_hold(mut cx: Cx, st: State, v: Val, what: str, at: u32) {
+    for ways in v.no { cx.goals.push(goal(what, at, with_all(st, ways))) }
+}
+
+/// Each way of `a` together with each way of `b`.
+pub fn both_ways(a: Vec<Vec<str>>, b: Vec<Vec<str>>) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for x in a {
+        for y in b {
+            let w = x.clone()
+            for atom in y { w.push(atom.clone()) }
+            out.push(move w)
+        }
+    }
+    out
+}
+
+pub fn cut(st: State, depth: u64) -> State {
+    let s = st.clone()
+    while s.env.len() > depth { let _ = s.env.pop() ?? Bind { name: "", val: Val {} } }
+    s
+}
+
+priv fn variable(mut cx: Cx, mut st: State) -> str {
+    let name = "v${cx.next}"
+    cx.next += 1
+    st.vars.push(name.clone())
+    name
+}
+
+/// A number the inputs fix, described by the facts the caller adds.
+pub fn derived(mut cx: Cx, mut st: State, ty: str) -> Val {
+    let name = variable(mut cx, mut st)
+    if ceil(ty) is .Some(c) { st.hyps.push("$name ≤ $c") }
+    number(name, ty)
+}
+
+/// An unknown value of type `tag`. While `cx.inputs`, `label` says how to print it; else it is loose.
+pub fn fresh(tree: blood.Surface, mut cx: Cx, mut st: State, tag: str, label: str) -> Val fails { Unsupported } {
+    if tag == "f64" || tag == "f32" {
+        // Nothing is tracked, but a goal that rests on it must count as loose.
+        return Val { kind: tag.clone() }
+    }
+    if tag == "str" || tag.starts_with("list:") {
+        let n = fresh(tree, mut cx, mut st, "u64", "$label.len()")?
+        return Val { kind: tag.clone(), parts: [Bind { name: "len", val: move n }] }
+    }
+    if tag.starts_with("struct:") {
+        let parts: Vec<Bind> = []
+        for f in struct_fields(tree, tag, 0)? { parts.push(Bind { name: f.0.clone(), val: fresh(tree, mut cx, mut st, f.1, "$label.${f.0}")? }) }
+        return Val { kind: tag.clone(), parts: move parts }
+    }
+    if is_enum(tag) {
+        let vs = variants(tree, tag, 0)?
+        let which = variable(mut cx, mut st)
+        st.hyps.push("$which < ${vs.len()}")
+        note(mut cx, which, label, tag, vs)
+        let parts: Vec<Bind> = [Bind { name: "#tag", val: number(which, "u64") }]
+        for v in vs { for f in v.fields { parts.push(Bind { name: "${v.name}.${f.0}", val: fresh(tree, mut cx, mut st, f.1, "$label.${v.name}")? }) } }
+        return Val { kind: tag.clone(), parts: move parts }
+    }
+    let name = variable(mut cx, mut st)
+    note(mut cx, name, label, tag, [])
+    if tag == "bool" {
+        st.hyps.push("$name ≤ 1")
+        return Val { yes: [["1 ≤ $name"]], no: [["$name < 1"]] }
+    }
+    let .Some(c) = ceil(tag) else { fail no(0, "type $tag is not modelled") }
+    st.hyps.push("$name ≤ $c")
+    number(name, tag)
+}
+
+priv fn note(mut cx: Cx, name: str, label: str, tag: str, vs: Vec<Variant>) {
+    if !cx.inputs { cx.loose.push(name.clone()); return }
+    let cases: Vec<str> = []
+    for v in vs { cases.push(v.name.clone()) }
+    cx.labels.push(Label { name: name.clone(), text: label.clone(), tag: tag.clone(), cases: move cases })
+}
+
+/// A bool nothing is known about.
+pub fn maybe(tree: blood.Surface, mut cx: Cx, mut st: State) -> Val fails { Unsupported } {
+    let was = cx.inputs
+    cx.inputs = false
+    let v = fresh(tree, mut cx, mut st, "bool", "")?
+    cx.inputs = was
+    v
+}
+
+priv fn derives_eq(tree: blood.Surface, tag: str) -> bool {
+    let .Some(i) = declared(tree, tag.replace("enum:", "")) else { return false }
+    for a in tree.items[i].attrs {
+        if a.path != "derive" { continue }
+        for x in a.args { if tree.exprs[x.value.index()].kind.clone() is .Path { name } && (name == "Eq" || name == "std.Eq") { return true } }
+    }
+    false
+}
+
+/// The one type of this name, or None when two namespaces in the file both have it.
+priv fn declared(tree: blood.Surface, name: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..tree.items.len() {
+        if tree.items[i].name == name && (tree.items[i].kind is .Struct || tree.items[i].kind is .Enum || tree.items[i].kind is .Alias) {
+            if found.is_some() { return .None }
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+/// Each field of the struct `tag` names, with its type.
+pub fn struct_fields(tree: blood.Surface, tag: str, at: u32) -> Vec<(str, str)> fails { Unsupported } {
+    let name = tag.replace("struct:", "")
+    let .Some(i) = declared(tree, name) else { fail no(at, "type $name is not declared in this file") }
+    if !tree.items[i].generics.is_empty() { fail no(at, "generic type $name is not modelled") }
+    match tree.items[i].kind.clone() {
+        .Struct { fields } => {
+            let out: Vec<(str, str)> = []
+            for f in fields { out.push((f.name.clone(), tag_for(tree, f.ty)?)) }
+            out
+        }
+        _ => fail no(at, "$name is not a struct"),
+    }
+}
+
+pub fn variants(tree: blood.Surface, tag: str, at: u32) -> Vec<Variant> fails { Unsupported } {
+    if tag.starts_with("opt:") {
+        return [Variant { name: "None", fields: [] }, Variant { name: "Some", fields: [("value", tag[4..tag.len()].clone())] }]
+    }
+    let name = tag.replace("enum:", "")
+    let .Some(i) = declared(tree, name) else { fail no(at, "type $name is not declared in this file") }
+    if !tree.items[i].generics.is_empty() { fail no(at, "generic type $name is not modelled") }
+    match tree.items[i].kind.clone() {
+        .Enum { variants } => {
+            let out: Vec<Variant> = []
+            for v in variants {
+                let fields: Vec<(str, str)> = []
+                for f in v.fields { fields.push((f.name.clone(), tag_for(tree, f.ty)?)) }
+                out.push(Variant { name: v.name.clone(), fields: move fields })
+            }
+            out
+        }
+        _ => fail no(at, "$name is not an enum"),
+    }
+}
+
+/// The tag for a written type.
+pub fn tag_for(tree: blood.Surface, id: blood.SurfaceTyId) -> str fails { Unsupported } {
+    let t = tree.types[id.index()].clone()
+    let at = t.span.lo
+    match t.kind {
+        .View { elem } => tag_for(tree, elem)?,
+        .Slice { elem } => "list:${tag_for(tree, elem)?}",
+        .Path { name, args } => {
+            if declared(tree, name) is .Some(i) {
+                if !args.is_empty() { fail no(at, "generic type $name is not modelled") }
+                return match tree.items[i].kind.clone() {
+                    .Struct { .. } => "struct:$name",
+                    .Enum { .. } => "enum:$name",
+                    _ => fail no(at, "type alias $name is not modelled"),
+                }
+            }
+            if args.len() == 1 && name == "Vec" { return "list:${tag_for(tree, args[0])?}" }
+            if args.len() == 1 && name == "Option" { return "opt:${tag_for(tree, args[0])?}" }
+            if args.is_empty() && (name == "bool" || name == "str" || name == "f64" || name == "f32" || ceil(name).is_some()) { return name.clone() }
+            fail no(at, "type $name is not modelled")
+        }
+        _ => fail no(at, "this type is not modelled"),
+    }
+}
+
+/// The type of a value, when it is known.
+pub fn tag_of(v: Val) -> str { if !v.kind.is_empty() { v.kind.clone() } else if is_bool(v) { "bool" } else { v.ty.clone() } }
+
+/// Give `v` the type `tag`.
+pub fn coerce(tree: blood.Surface, mut cx: Cx, st: State, v: Val, tag: str, at: u32) -> (State, Val) fails { Unsupported } {
+    if !v.unit && tag_of(v) == tag && !tag.is_empty() { return (st.clone(), v.clone()) }
+    if tag == "f64" || tag == "f32" {
+        if v.kind == "float" || (is_num(v) && v.ty.is_empty()) { return (st.clone(), Val { kind: tag.clone() }) }
+    }
+    if tag.starts_with("list:") && v.kind == "list:?" {
+        let r = v.clone()
+        r.kind = tag.clone()
+        return (st.clone(), move r)
+    }
+    if is_enum(tag) && v.kind.starts_with("variant:") {
+        let name = v.kind.replace("variant:", "")
+        let vs = variants(tree, tag, at)?
+        for i in 0..vs.len() {
+            if vs[i].name != name { continue }
+            let given: Vec<Bind> = v.parts.clone()
+            if given.len() != vs[i].fields.len() { fail no(at, "default fields of $name are not modelled") }
+            let s = st.clone()
+            let parts: Vec<Bind> = [Bind { name: "#tag", val: number("$i", "u64") }]
+            for k in 0..given.len() {
+                let at_field: Option<u64> = .None
+                for j in 0..vs[i].fields.len() { if given[k].name == vs[i].fields[j].0 || given[k].name == "$j" { at_field = .Some(j) } }
+                let .Some(j) = at_field else { fail no(at, "$name has no field ${given[k].name}") }
+                let (s2, x) = coerce(tree, mut cx, s, given[k].val, vs[i].fields[j].1, at)?
+                s = move s2
+                parts.push(Bind { name: "$name.${vs[i].fields[j].0}", val: move x })
+            }
+            return (move s, Val { kind: tag.clone(), parts: move parts })
+        }
+        fail no(at, "no variant $name here")
+    }
+    if !is_num(v) || !v.ty.is_empty() { fail no(at, "expected $tag here") }
+    let .Some(top) = ceil(tag) else { fail no(at, "expected $tag here") }
+    let half = shift_of(tag)
+    let what = "literal fits its type"
+    if v.num.starts_with("-") {
+        if half.is_empty() { fail no(at, "a negative number can't be $tag") }
+        let m = v.num[1..v.num.len()].clone()
+        return (must(mut cx, st, "$half < $m", "$m ≤ $half", what, at), number("($half - $m)", tag))
+    }
+    if half.is_empty() { return (must(mut cx, st, "$top < ${v.num}", "${v.num} ≤ $top", what, at), number(v.num, tag)) }
+    (must(mut cx, st, "$half ≤ ${v.num}", "${v.num} < $half", what, at), number("($half + ${v.num})", tag))
+}
+
+/// `a` and `b` as numbers of one type.
+pub fn pair(tree: blood.Surface, mut cx: Cx, st: State, a: Val, b: Val, at: u32) -> (State, Val, Val) fails { Unsupported } {
+    if !is_num(a) || !is_num(b) { fail no(at, "expected numbers here") }
+    let ty = if a.ty.is_empty() { b.ty.clone() } else { a.ty.clone() }
+    if ty.is_empty() { fail no(at, "two bare literals: give one a type") }
+    let (s1, x) = coerce(tree, mut cx, st, a, ty, at)?
+    let (s2, y) = coerce(tree, mut cx, s1, b, ty, at)?
+    (move s2, move x, move y)
+}
+
+/// `x / y` and `x % y` for naturals with `1 ≤ y` known.
+priv fn split(mut cx: Cx, mut st: State, x: str, y: str, ty: str) -> (str, str) {
+    let q = derived(mut cx, mut st, ty)
+    let r = derived(mut cx, mut st, ty)
+    st.hyps.push(same(x, "($y * ${q.num}) + ${r.num}"))
+    st.hyps.push("${r.num} < $y")
+    (q.num.clone(), r.num.clone())
+}
+
+pub fn arith(tree: blood.Surface, op: std.meta.BinOp, a0: Val, b0: Val, mut cx: Cx, st0: State, at: u32) -> Vec<(State, Val)> fails { Unsupported } {
+    if is_float(a0) || is_float(b0) {
+        // Rounding is not modelled, so the result is simply unknown.
+        let k = if a0.kind == "f64" || a0.kind == "f32" { a0.kind.clone() } else if b0.kind == "f64" || b0.kind == "f32" { b0.kind.clone() } else { "float" }
+        if !(is_float(a0) || is_num(a0)) || !(is_float(b0) || is_num(b0)) { fail no(at, "expected numbers here") }
+        return [(st0.clone(), Val { kind: move k })]
+    }
+    if op is .Shl || op is .Shr {
+        if !is_num(a0) || !is_num(b0) || a0.ty.is_empty() || !shift_of(b0.ty).is_empty() || b0.num.starts_with("-") { fail no(at, "this shift is not modelled") }
+        let bits = if a0.ty.ends_with("8") { "8" } else if a0.ty.ends_with("16") { "16" } else if a0.ty.ends_with("32") { "32" } else { "64" }
+        let s = must(mut cx, st0, "$bits ≤ ${b0.num}", "${b0.num} < $bits", "shift is smaller than the number of bits", at)
+        let r = fresh(tree, mut cx, mut s, a0.ty, "")?
+        if op is .Shr && shift_of(a0.ty).is_empty() { s.hyps.push("${r.num} ≤ ${a0.num}") }
+        return [(move s, move r)]
+    }
+    let (st, a, b) = pair(tree, mut cx, st0, a0, b0, at)?
+    let ty = a.ty.clone()
+    let top = ceil(ty) ?? "0"
+    let half = shift_of(ty)
+    let signed = !half.is_empty()
+    let x = a.num.clone()
+    let y = b.num.clone()
+    match op {
+        .BitAnd | .BitOr | .BitXor => {
+            let s = st.clone()
+            let r = fresh(tree, mut cx, mut s, ty, "")?
+            if !signed && op is .BitAnd { s.hyps.push("${r.num} ≤ $x"); s.hyps.push("${r.num} ≤ $y") }
+            if !signed && op is .BitOr { s.hyps.push("$x ≤ ${r.num}"); s.hyps.push("$y ≤ ${r.num}") }
+            [(move s, move r)]
+        }
+        .Add => {
+            if !signed { return [(must(mut cx, st, "$top < ($x + $y)", "($x + $y) ≤ $top", "`+` does not overflow", at), number("($x + $y)", ty))] }
+            let s = must(mut cx, st, "($x + $y) < $half", "$half ≤ ($x + $y)", "`+` does not overflow", at)
+            let s2 = must(mut cx, s, "($top + $half) < ($x + $y)", "($x + $y) ≤ ($top + $half)", "`+` does not overflow", at)
+            [(move s2, number("(($x + $y) - $half)", ty))]
+        }
+        .Sub => {
+            if !signed { return [(must(mut cx, st, "$x < $y", "$y ≤ $x", "`-` does not go below zero", at), number("($x - $y)", ty))] }
+            let s = must(mut cx, st, "($x + $half) < $y", "$y ≤ ($x + $half)", "`-` does not overflow", at)
+            let s2 = must(mut cx, s, "($top + $y) < ($x + $half)", "($x + $half) ≤ ($top + $y)", "`-` does not overflow", at)
+            [(move s2, number("(($x + $half) - $y)", ty))]
+        }
+        .Mul => {
+            if !signed { return [(must(mut cx, st, "$top < ($x * $y)", "($x * $y) ≤ $top", "`*` does not overflow", at), number("($x * $y)", ty))] }
+            // With x = a + H and y = b + H: a*b + H + H*(x + y) = x*y + H*H + H.
+            let low = "($half * ($x + $y))"
+            let high = "((($x * $y) + ($half * $half)) + $half)"
+            let s = must(mut cx, st, "$high < $low", "$low ≤ $high", "`*` does not overflow", at)
+            let s2 = must(mut cx, s, "($top + $low) < $high", "$high ≤ ($top + $low)", "`*` does not overflow", at)
+            let p = derived(mut cx, mut s2, ty)
+            s2.hyps.push(same("(${p.num} + $low)", high))
+            [(move s2, move p)]
+        }
+        .Div | .Rem => {
+            if !signed {
+                let s = must(mut cx, st, "$y < 1", "1 ≤ $y", "no division by zero", at)
+                let (q, r) = split(mut cx, mut s, x, y, ty)
+                return [(move s, number(if op is .Div { q } else { r }, ty))]
+            }
+            if !cx.assume { cx.goals.push(goal("no division by zero", at, with_one(st, same(y, half)))) }
+            let out: Vec<(State, Val)> = []
+            for x_neg in [false, true] {
+                for y_neg in [false, true] {
+                    // Divide the sizes, then put the sign back: Blood rounds toward zero.
+                    let s = st.clone()
+                    let p = derived(mut cx, mut s, ty)
+                    let d = derived(mut cx, mut s, ty)
+                    s.hyps.push(if x_neg { same("($x + ${p.num})", half) } else { same(x, "($half + ${p.num})") })
+                    s.hyps.push(if y_neg { same("($y + ${d.num})", half) } else { same(y, "($half + ${d.num})") })
+                    if x_neg { s.hyps.push("1 ≤ ${p.num}") }
+                    s.hyps.push("1 ≤ ${d.num}")
+                    let (q, r) = split(mut cx, mut s, p.num, d.num, ty)
+                    if x_neg && y_neg { s = must(mut cx, s, "$top < ($half + $q)", "($half + $q) ≤ $top", "`/` does not overflow", at) }
+                    let size = if op is .Div { q.clone() } else { r.clone() }
+                    let below = if op is .Div { x_neg != y_neg } else { x_neg }
+                    out.push((move s, number(if below { "($half - $size)" } else { "($half + $size)" }, ty)))
+                }
+            }
+            out
+        }
+        _ => fail no(at, "this operator is not modelled"),
+    }
+}
+
+pub fn negate(tree: blood.Surface, mut cx: Cx, st: State, v: Val, at: u32) -> (State, Val) fails { Unsupported } {
+    if is_float(v) { return (st.clone(), v.clone()) }
+    if !is_num(v) { fail no(at, "expected a number here") }
+    if v.ty.is_empty() {
+        if v.num.starts_with("-") { return (st.clone(), number(v.num[1..v.num.len()].clone(), "")) }
+        return (st.clone(), number("-${v.num}", ""))
+    }
+    let half = shift_of(v.ty)
+    if half.is_empty() { fail no(at, "`-` on an unsigned number") }
+    (must(mut cx, st, "${v.num} < 1", "1 ≤ ${v.num}", "`-` does not overflow", at), number("(($half + $half) - ${v.num})", v.ty))
+}
+
+pub fn compare(tree: blood.Surface, op: std.meta.BinOp, a0: Val, b0: Val, mut cx: Cx, st0: State, at: u32) -> (State, Val) fails { Unsupported } {
+    let equality = op is .Eq || op is .Ne
+    let st = st0.clone()
+    let a = a0.clone()
+    let b = b0.clone()
+    if is_float(a) || is_float(b) {
+        let v = maybe(tree, mut cx, mut st)?
+        return (move st, move v)
+    }
+    if equality && !is_num(a) {
+        let equal: Vec<Vec<str>> = []
+        let differ: Vec<Vec<str>> = []
+        if is_bool(a) && is_bool(b) {
+            equal = both_ways(a.yes, b.yes)
+            for w in both_ways(a.no, b.no) { equal.push(w.clone()) }
+            differ = both_ways(a.yes, b.no)
+            for w in both_ways(a.no, b.yes) { differ.push(w.clone()) }
+        } else {
+            if a.unit || b.unit { fail no(at, "comparing `()` is not modelled") }
+            if a.kind.starts_with("variant:") { let (s, v) = coerce(tree, mut cx, st, a, tag_of(b), at)?; st = move s; a = move v }
+            if b.kind.starts_with("variant:") { let (s, v) = coerce(tree, mut cx, st, b, tag_of(a), at)?; st = move s; b = move v }
+            if a.kind == "list:?" || b.kind == "list:?" { a.kind = b.kind.clone() }
+            if a.kind != b.kind { fail no(at, "comparing two different types") }
+            let sized_kind = a.kind == "str" || a.kind.starts_with("list:")
+            // A hand-written `Eq` can say anything, so only a derived one is read as "same variant".
+            let plain = a.kind.starts_with("enum:") && derives_eq(tree, a.kind)
+            if plain { for v in variants(tree, a.kind, at)? { if !v.fields.is_empty() { plain = false } } }
+            if plain {
+                let x = a.parts[0].val.num.clone()
+                let y = b.parts[0].val.num.clone()
+                equal = [[same(x, y)]]
+                differ = [["$x < $y"], ["$y < $x"]]
+            } else {
+                // Equal texts and lists have equal lengths; the rest is unknown.
+                let m = maybe(tree, mut cx, mut st)?
+                equal = m.yes.clone()
+                if sized_kind { equal[0].push(same(a.parts[0].val.num, b.parts[0].val.num)) }
+                differ = m.no.clone()
+            }
+        }
+        return (move st, if op is .Eq { Val { yes: move equal, no: move differ } } else { Val { yes: move differ, no: move equal } })
+    }
+    let (s, p, q) = pair(tree, mut cx, st, a, b, at)?
+    let x = p.num.clone()
+    let y = q.num.clone()
+    let v = match op {
+        .Lt => Val { yes: [["$x < $y"]], no: [["$y ≤ $x"]] },
+        .Le => Val { yes: [["$x ≤ $y"]], no: [["$y < $x"]] },
+        .Gt => Val { yes: [["$y < $x"]], no: [["$x ≤ $y"]] },
+        .Ge => Val { yes: [["$y ≤ $x"]], no: [["$x < $y"]] },
+        .Eq => Val { yes: [[same(x, y)]], no: [["$x < $y"], ["$y < $x"]] },
+        .Ne => Val { yes: [["$x < $y"], ["$y < $x"]], no: [[same(x, y)]] },
+        _ => fail no(at, "this comparison is not modelled"),
+    }
+    (move s, move v)
+}
+
+pub fn literal(spelling: str, at: u32) -> Val fails { Unsupported } {
+    if spelling == "true" { return boolean(true) }
+    if spelling == "false" { return boolean(false) }
+    if spelling == "()" { return nothing() }
+    let n = spelling.len()
+    if n == 3 && spelling.byte(0) == 39 && spelling.byte(2) == 39 { return number("${spelling.byte(1)}", "") }
+    let sign = if spelling.starts_with("-") { "-" } else { "" }
+    let digits = ""
+    let dots: u64 = 0
+    for i in sign.len()..n {
+        let b = spelling.byte(i)
+        if b == '_' { continue }
+        if b == '.' { dots += 1; continue }
+        if b < '0' || b > '9' { fail no(at, "literal $spelling is not modelled") }
+        digits.push(spelling[i..i + 1])
+    }
+    if dots == 1 && !digits.is_empty() { return Val { kind: "float" } }
+    // A leading zero would be a second spelling of the same number; keep one.
+    if dots > 0 || digits.is_empty() || (digits.len() > 1 && digits.byte(0) == '0') { fail no(at, "literal $spelling is not modelled") }
+    number("$sign$digits", "")
+}

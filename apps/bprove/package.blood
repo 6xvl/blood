@@ -1,0 +1,7 @@
+/// `bprove`: proves `requires`/`ensures` contracts before the program runs, using the AnTT proof checker.
+Package {
+    name: "bprove"
+    src: "."
+    entry: "bprove.main"
+    deps: [Dep { name: "blood", caps: [.Net] }]
+}

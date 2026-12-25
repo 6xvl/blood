@@ -1,0 +1,100 @@
+/// What the translator must refuse, and what it must ask for. No AnTT needed.
+namespace bprove
+
+/// "" when `src`'s only function is modelled, else why not.
+fn refusal(src: str) -> str {
+    try {
+        let tree = blood.parse("namespace t\n$src")?
+        let _ = goals_of(tree, tree.items[0])?
+        ""
+    } catch {
+        Unsupported { why, .. } => why.clone(),
+        _ => "does not parse",
+    }
+}
+
+fn asks(src: str, what: str) -> bool {
+    try {
+        let tree = blood.parse("namespace t\n$src")?
+        let cx = goals_of(tree, tree.items[0])?
+        for g in cx.goals { if g.what.contains(what) { return true } }
+        false
+    } catch {
+        _ => false,
+    }
+}
+
+test "plain arithmetic is modelled" {
+    assert refusal("fn f(a: u64) -> u64 { a / 2 }") == ""
+}
+
+test "break with a value, generics, effects and wrapping are refused" {
+    assert refusal("fn f(a: u64) -> u64 { let s: u64 = 0\n for i in 0..a { s += i\n break 3 }\n s }") != ""
+    assert refusal("fn f<T>(a: u64) -> u64 { a }") != ""
+    assert refusal("fn f(a: u64) -> u64 needs { E } { a }") != ""
+    assert refusal("@overflow(wrap)\nfn f(a: u64) -> u64 { a + 1 }") != ""
+    assert refusal("fn f(mut a: u64) -> u64 { a }") != ""
+    assert refusal("fn f(a: u64) -> u64 { g(a) }") != ""
+}
+
+test "every trap becomes a question" {
+    assert asks("fn f(a: u64, b: u64) -> u64 { a + b }", "`+` does not overflow")
+    assert asks("fn f(a: u64, b: u64) -> u64 { a * b }", "`*` does not overflow")
+    assert asks("fn f(a: u64, b: u64) -> u64 { a - b }", "below zero")
+    assert asks("fn f(a: u64, b: u64) -> u64 { a % b }", "division by zero")
+    assert asks("fn f(a: u8) -> u8 { let x: u8 = 300\n x }", "literal fits")
+}
+
+test "an early return still owes the ensures" {
+    assert asks("fn f(a: u64) -> u64 ensures { r => r > 0 } { if a == 0 { return a }\n a }", "`ensures` holds")
+}
+
+test "a loop owes its asserts on the first and next rounds" {
+    let f = "fn f(n: u64) -> u64 { let s: u64 = 0\n for i in 0..n { assert s <= i\n s += 1 }\n s }"
+    assert refusal(f) == ""
+    assert asks(f, "on the first round")
+    assert asks(f, "on the next round")
+}
+
+test "a read past the end of a text is asked about" {
+    assert asks("fn f(s: str, i: u64) -> u8 { s.byte(i) }", "inside the text")
+}
+
+test "slices, unknown methods, missing fields and generic structs are refused" {
+    assert refusal("fn f(s: str) -> str { s[0..1] }") != ""
+    assert refusal("fn f(s: str) -> str { s.trim() }") != ""
+    assert refusal("fn f(a: u64) -> u64 { a.x }") != ""
+    assert refusal("fn f(p: Q) -> u64 { p.x }") != ""
+    assert refusal("fn f(a: Map<u64, u64>) -> u64 { 0 }") != ""
+}
+
+test "signed numbers, lists, options and failing functions are modelled" {
+    assert refusal("fn f(a: i64, b: i64) -> i64 { a / b }") == ""
+    assert asks("fn f(a: i64, b: i64) -> i64 { a / b }", "`/` does not overflow")
+    assert asks("fn f(a: i8) -> i8 { -a }", "`-` does not overflow")
+    assert asks("fn f(a: u8, n: u8) -> u8 { a << n }", "number of bits")
+    assert asks("fn f(v: Vec<u64>, i: u64) -> u64 { v[i] }", "inside the list")
+    assert refusal("fn f(a: Option<u64>) -> u64 { a ?? 0 }") == ""
+    assert refusal("fn f(a: u64) -> u64 fails { E } { a }") == ""
+}
+
+test "a match owes every case" {
+    assert asks("fn f(a: Option<u64>) -> u64 { match a { .Some(x) => x } }", "covers every case")
+}
+
+fn parsed(said: str, fact: str) -> bool { holds(fact, suggested(said)) catch { std.Malformed { .. } => false, } }
+
+test "a suggested value is only believed when the fact really holds" {
+    let said = "fails, at `v0` = 255, `v1` = `3`, `v0 * v1` = `12`"
+    assert parsed(said, "255 < (v0 + v1)")
+    assert !parsed(said, "255 < (v0 - v1)")
+    assert parsed(said, "◌≡◌ {A = ℕ} ((v1 - v0)) (0)")
+    assert parsed(said, "v0 ≤ 255") && !parsed(said, "v0 < 255")
+    assert !parsed(said, "nonsense")
+}
+
+test "a refusal is matched to its own goal only" {
+    let said = "refused src/Lib.antt:5:2: No: in `g1`: at `v0` = 7\nsrc/Lib.antt:9:2: No: in `g12`: at `v0` = 9\n"
+    assert said_of(said, "g1").contains("7") && !said_of(said, "g1").contains("9")
+    assert said_of(said, "g12").contains("9") && said_of(said, "g2").is_empty()
+}
