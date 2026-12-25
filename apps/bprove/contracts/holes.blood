@@ -1,0 +1,32 @@
+/// False contracts an earlier version accepted, or would have. Only the helper `len2` is true; nothing else may ever be PROVED.
+namespace holes
+
+fn idx() -> u64 ensures { r => r >= 0 } { let v: Vec<u64> = [4]; let z: u64 = 0; v[{ v.clear(); z }] }
+
+fn len2(v: Vec<u64>, k: u64) -> u64 ensures { r => r == v.len() } { v.len() }
+fn argvec() -> u64 ensures { r => r == 0 } { let v: Vec<u64> = []; len2(v, { v.push(1); 0 }) }
+
+enum C { A, B }
+impl std.Eq for C { fn eq(x: C, y: C) -> bool { true } }
+fn eqc() -> bool ensures { r => r } { let a: C = .A; let b: C = .B; a != b }
+
+fn strb() -> u64 ensures { r => r == 4 } { "a$$b".len() }
+
+fn leak() -> bool ensures { r => r } {
+    let x: u64 = 1
+    let o: Option<u64> = .Some(9)
+    { o is .Some(x) } && x == 9
+}
+
+fn twice() -> u64 ensures { r => r >= 2 } {
+    let v: Vec<u64> = []
+    let n: u64 = 1
+    for i in 0..n {
+        assert ({ v.push(1); true })
+        assert v.len() >= 1
+    }
+    v.len()
+}
+
+const _1: u64 = 2
+fn und() -> u64 ensures { r => r == 1 } { _1 }

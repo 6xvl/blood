@@ -1,0 +1,5 @@
+/// Contracts bprove must judge the same way on every commit.
+Package {
+    name: "bprove-contracts"
+    src: "."
+}

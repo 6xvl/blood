@@ -1,0 +1,224 @@
+contracts/demo.blood
+  PROVED clamp
+  PROVED average
+  PROVED percent
+  PROVED safe_percent
+  BROKEN bad_average
+  BROKEN bad_next
+  BROKEN bad_call
+  PROVED sum_to
+  NOT PROVED bad_sum
+  PROVED count_down
+contracts/demo2.blood
+  PROVED ordered
+  PROVED width
+  PROVED withdraw
+  PROVED first_word
+  PROVED count_spaces
+  PROVED padded
+  BROKEN bad_last
+  BROKEN bad_withdraw
+contracts/good.blood
+  PROVED abs16
+  PROVED add8
+  PROVED sub8
+  PROVED triple
+  PROVED times_minus_two
+  NOT PROVED small_product
+  PROVED halve
+  PROVED rem3
+  PROVED rejoin
+  PROVED minus_seven_halved
+  PROVED minus_seven_rest
+  PROVED seven_by_minus_two
+  PROVED safe_div
+  PROVED lowest
+  PROVED make_positive
+  PROVED wide_sum
+  PROVED gap
+  PROVED low_bits
+  PROVED either
+  PROVED differing
+  PROVED shift_down
+  PROVED shift_up
+  PROVED sign_bits
+  PROVED last_index
+  PROVED get_or
+  PROVED count_big
+  PROVED any_zero
+  PROVED largest
+  PROVED numbers
+  PROVED with_two
+  PROVED set_first
+  PROVED zeroed
+  PROVED third_of_three
+  PROVED slice_middle
+  PROVED shorter
+  PROVED slice_is_empty
+  PROVED next_light
+  UNSUPPORTED wait
+  PROVED longest_side
+  PROVED sign
+  PROVED weekend
+  PROVED as_number
+  PROVED capped
+  PROVED or_seven
+  PROVED is_small
+  PROVED bump
+  PROVED find
+  PROVED take
+  PROVED take_twice
+  PROVED take_or_zero
+  PROVED digit
+  PROVED item
+  PROVED count_up
+  PROVED choose
+  PROVED averaged
+  PROVED moved
+  PROVED mirrored
+  PROVED grid
+  PROVED sum_signed
+  PROVED count_to
+  PROVED by_threes
+  PROVED drain
+  PROVED halvings
+  PROVED lower_bound
+  PROVED stop_early
+  PROVED max2
+  PROVED max3
+  PROVED nth_or_last
+  PROVED capped_then_shifted
+contracts/holes.blood
+  UNSUPPORTED idx
+  PROVED len2
+  UNSUPPORTED argvec
+  NOT PROVED eqc
+  NOT PROVED strb
+  BROKEN leak
+  UNSUPPORTED twice
+  UNSUPPORTED und
+contracts/traps.blood
+  BROKEN w1
+  BROKEN w2
+  BROKEN w3
+  BROKEN w4
+  BROKEN w5
+  BROKEN w6
+  BROKEN w7
+  BROKEN w8
+  BROKEN w9
+  BROKEN w10
+  NOT PROVED w11
+  BROKEN w12
+  BROKEN w13
+  NOT PROVED w14
+contracts/traps2.blood
+  BROKEN t1
+  BROKEN t2
+  BROKEN t3
+  NOT PROVED t4
+  BROKEN t5
+  NOT PROVED t6
+  NOT PROVED t7
+  NOT PROVED t8
+  NOT PROVED t9
+  BROKEN t10
+  NOT PROVED t11
+  NOT PROVED t12
+  BROKEN t13
+  NOT PROVED t14
+  NOT PROVED t15
+contracts/traps3.blood
+  BROKEN neg_min
+  BROKEN abs_min
+  BROKEN add_edge
+  BROKEN sub_edge
+  NOT PROVED mul_edge
+  BROKEN mul_sign
+  BROKEN div_floor
+  BROKEN div_down
+  BROKEN div_min
+  BROKEN rem_min
+  BROKEN div_zero
+  BROKEN rem_sign
+  BROKEN rem_by_negative
+  BROKEN next_edge
+  BROKEN widen_sign
+  BROKEN below_min
+  BROKEN shl_width
+  BROKEN shr_width
+  NOT PROVED shr_smaller
+  NOT PROVED shl_grows
+  NOT PROVED shr_is_div
+  NOT PROVED shr_sign
+  NOT PROVED and_smaller
+  NOT PROVED and_signed
+  NOT PROVED or_adds
+  NOT PROVED xor_grows
+  BROKEN last_item
+  BROKEN at_end
+  BROKEN neighbour
+  BROKEN push_keeps
+  BROKEN set_past
+  NOT PROVED set_keeps_item
+  NOT PROVED read_past
+  NOT PROVED count_strict
+  NOT PROVED sum_bytes
+  NOT PROVED no_zero
+  BROKEN empty_or_one
+  NOT PROVED same_length_same_list
+  NOT PROVED one_too_many
+  BROKEN stuck_light
+  UNSUPPORTED or_pattern
+  BROKEN guard_edge
+  BROKEN forgotten_shape
+  BROKEN guard_falls_through
+  BROKEN sign_of_zero
+  BROKEN bool_arms
+  BROKEN else_too_big
+  BROKEN default_only
+  BROKEN is_with_test
+  BROKEN bump_top
+  NOT PROVED found_after
+  BROKEN take_loose
+  BROKEN fail_traps
+  BROKEN digit_edge
+  BROKEN fails_the_wrong_way
+  PROVED take
+  NOT PROVED passed_on
+  NOT PROVED default_too_big
+  NOT PROVED equals_itself
+  NOT PROVED ordered_floats
+  NOT PROVED adding_one
+  BROKEN count_lost
+  BROKEN moved_far
+  BROKEN not_mirrored
+  BROKEN wrong_field
+  NOT PROVED by_twos
+  BROKEN stops_at_one
+  NOT PROVED misses_zero
+  NOT PROVED down_past_zero
+  BROKEN bound_then_read
+  BROKEN assert_first
+  NOT PROVED assert_later
+  NOT PROVED last_round
+  NOT PROVED grid_edge
+  PROVED clamp
+  NOT PROVED clamp_keeps
+  BROKEN clamp_backwards
+  NOT PROVED clamp_plus
+  NOT PROVED dollars
+  IMPOSSIBLE never_a
+  IMPOSSIBLE never_b
+  IMPOSSIBLE never_c
+  IMPOSSIBLE never_d
+  IMPOSSIBLE never_e
+  IF IT ENDS forever
+  IF IT ENDS same_again
+  IF IT ENDS skips_the_step
+  NOT PROVED stuck_at_one
+  IF IT ENDS both_move
+  IF IT ENDS calls_itself
+  IF IT ENDS ping
+  IF IT ENDS pong
+  IF IT ENDS calls_forever

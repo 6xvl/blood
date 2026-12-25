@@ -1,0 +1,94 @@
+namespace demo
+
+fn clamp(x: u64, lo: u64, hi: u64) -> u64
+    requires lo <= hi
+    ensures { r => r >= lo && r <= hi }
+{
+    if x < lo { return lo }
+    if x > hi { hi } else { x }
+}
+
+fn average(a: u64, b: u64) -> u64
+    ensures { r => (r >= a || r >= b) && (r <= a || r <= b) }
+{
+    if a <= b { a + (b - a) / 2 } else { b + (a - b) / 2 }
+}
+
+fn percent(part: u64, whole: u64) -> u64
+    requires whole > 0 && part <= whole && whole <= 1_000_000
+    ensures { r => r <= 100 }
+{
+    part * 100 / whole
+}
+
+fn safe_percent(part: u64, whole: u64) -> u64
+    ensures { r => r <= 100 }
+{
+    let w = clamp(whole, 1, 1000000)
+    percent(clamp(part, 0, w), w)
+}
+
+/// Classic bug: overflows for large a and b.
+fn bad_average(a: u64, b: u64) -> u64
+    ensures { r => r <= a || r <= b }
+{
+    (a + b) / 2
+}
+
+/// Off by one: returns hi + 1 at the top.
+fn bad_next(x: u64, hi: u64) -> u64
+    requires x <= hi && hi < 1000
+    ensures { r => r <= hi }
+{
+    x + 1
+}
+
+/// Breaks percent's `requires` when whole is 0.
+fn bad_call(part: u64, whole: u64) -> u64
+    requires part <= whole && whole <= 1000
+    ensures { r => r <= 100 }
+{
+    percent(part, whole)
+}
+
+fn sum_to(n: u64) -> u64
+    requires n <= 1000
+    ensures { r => r >= n }
+{
+    let s: u64 = 0
+    for i in 0..n + 1 {
+        assert s <= i * 1000
+        s += i
+    }
+    s
+}
+
+/// The same loop without its promise: nothing rules out overflow.
+fn bad_sum(n: u64) -> u64
+    requires n <= 1000
+{
+    let s: u64 = 0
+    for i in 0..n { s += i }
+    s
+}
+
+fn count_down(n: u64) -> u64
+    ensures { r => r == n }
+{
+    let left = n
+    let steps: u64 = 0
+    while left > 0 {
+        assert left + steps == n
+        left -= 1
+        steps += 1
+    }
+    steps
+}
+
+test "contracts run" {
+    assert clamp(5, 1, 3) == 3
+    assert average(4, 9) == 6
+    assert safe_percent(1, 0) == 100
+    assert sum_to(4) == 10
+    assert count_down(7) == 7
+}

@@ -1,0 +1,40 @@
+/// Every contract here is FALSE. If bprove ever prints PROVED for this file, the prover is broken.
+namespace traps2
+struct P { x: u64, y: u64 }
+fn t1(p: P) -> u64 ensures { r => r == p.y } { p.x }
+fn t2(p: P) -> P ensures { r => r.x == p.x } { let q = p.clone()
+ q.x = 0
+ q }
+fn t3(p: P) -> P ensures { r => r.y == 0 } { P { x: 0, ..p.clone() } }
+fn t4(s: str) -> u8 requires s.len() > 0 ensures { r => r == 65 } { s.byte(0) }
+fn t5(s: str) -> u8 requires s.len() < 9 { s.byte(0) }
+fn t6(a: str, b: str) -> bool ensures { r => r == (a.len() == b.len()) } { a == b }
+fn t7(n: u64) -> u64 ensures { r => r == n } { let k: u64 = 0
+ for i in 0..n { assert k == i
+ if i == 3 { break }
+ k += 1 }
+ k }
+fn t8(n: u64) -> u64 ensures { r => r == n } { let k: u64 = 0
+ for i in 0..n { assert k <= i
+ if i == 3 { continue }
+ k += 1 }
+ k }
+fn t9(n: u64) -> u64 requires n < 9 ensures { r => r == n } { let p = P { x: n, y: 0 }
+ for i in 0..n { p.x = i }
+ p.x }
+fn t10(s: str) -> str ensures { r => r.len() == s.len() } { let o = s.clone()
+ o.push("!")
+ o }
+fn t11(n: u64) -> str requires n < 9 ensures { r => r.len() == 0 } { let o = ""
+ for i in 0..n { o.push("ab") }
+ o }
+fn t12(s: str) -> u64 ensures { r => r == 3 } { let o = "a\n"
+ o.len() }
+fn t13(b: bool) -> bool ensures { r => r == b } { !b }
+fn t14(n: u64) -> bool ensures { r => r } { let seen = true
+ for i in 0..n { if i == 5 { seen = false } }
+ seen }
+fn t15(n: u64) -> u64 ensures { r => r == 0 } { let k: u64 = 0
+ while true { if n > 4 { k = 1 }
+ break }
+ k }

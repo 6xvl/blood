@@ -1,0 +1,86 @@
+namespace demo2
+
+struct Range { lo: u64, hi: u64 }
+
+struct Account { balance: u64, frozen: bool }
+
+fn ordered(a: u64, b: u64) -> Range
+    ensures { r => r.lo <= r.hi && (r.hi <= a || r.hi <= b) }
+{
+    if a <= b { Range { lo: a, hi: b } } else { Range { lo: b, hi: a } }
+}
+
+fn width(a: u64, b: u64) -> u64
+    ensures { r => r <= a || r <= b }
+{
+    let r = ordered(a, b)
+    r.hi - r.lo
+}
+
+fn withdraw(acc: Account, amount: u64) -> Account
+    ensures { r => r.balance <= acc.balance && r.frozen == acc.frozen }
+    ensures { r => !acc.frozen || r.balance == acc.balance }
+{
+    if acc.frozen || amount > acc.balance { return acc.clone() }
+    let next = acc.clone()
+    next.balance -= amount
+    next
+}
+
+/// How many bytes come before the first space.
+fn first_word(s: str) -> u64
+    ensures { r => r <= s.len() }
+{
+    let n: u64 = 0
+    for i in 0..s.len() {
+        assert n == i
+        if s.byte(i) == ' ' { break }
+        n += 1
+    }
+    n
+}
+
+fn count_spaces(s: str) -> u64
+    ensures { r => r <= s.len() }
+{
+    let n: u64 = 0
+    for i in 0..s.len() {
+        assert n <= i
+        if s.byte(i) != ' ' { continue }
+        n += 1
+    }
+    n
+}
+
+fn padded(s: str, width: u64) -> str
+    requires width <= 1000
+    ensures { r => r.len() >= width && r.len() >= s.len() }
+{
+    let out = s.clone()
+    while out.len() < width {
+        assert out.len() >= s.len()
+        out.push(" ")
+    }
+    out
+}
+
+fn bad_last(s: str) -> u8
+    requires s.len() < 100
+{
+    s.byte(s.len())
+}
+
+fn bad_withdraw(acc: Account, amount: u64) -> Account
+    ensures { r => r.balance <= acc.balance }
+{
+    Account { balance: acc.balance - amount, ..acc.clone() }
+}
+
+test "contracts run" {
+    assert width(9, 4) == 5
+    assert withdraw(Account { balance: 10, frozen: false }, 3).balance == 7
+    assert withdraw(Account { balance: 10, frozen: true }, 3).balance == 10
+    assert first_word("hello world") == 5
+    assert count_spaces("a b c") == 2
+    assert padded("ab", 5) == "ab   "
+}

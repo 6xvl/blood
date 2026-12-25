@@ -1,0 +1,578 @@
+/// Every contract here is TRUE. Whatever bprove doesn't print PROVED for is a gap in the prover.
+namespace good
+
+struct Point { x: i32, y: i32 }
+
+struct Reading { value: f64, count: u64 }
+
+struct Short { by: u64 }
+
+@derive(Copy, Eq)
+enum Light { Red, Amber, Green }
+
+enum Shape { Dot, Square { side: u64 }, Rect { w: u64, h: u64 } }
+
+// Signed numbers
+
+fn abs16(x: i16) -> i16
+    requires x > -32768
+    ensures { r => r >= 0 && (r == x || r == -x) }
+{
+    if x < 0 { -x } else { x }
+}
+
+fn add8(a: i8, b: i8) -> i8
+    requires a >= -64 && a < 64 && b >= -64 && b < 64
+    ensures { r => r <= 126 && (b < 0 || r >= a) }
+{
+    a + b
+}
+
+fn sub8(a: i8, b: i8) -> i8
+    requires a >= 0 && b >= 0
+    ensures { r => r <= a && r >= -127 }
+{
+    a - b
+}
+
+fn triple(x: i32) -> i32
+    requires x >= -1000 && x <= 1000
+    ensures { r => r == x + x + x }
+{
+    x * 3
+}
+
+fn times_minus_two(x: i16) -> i16
+    requires x >= -100 && x <= 100
+    ensures { r => r + x + x == 0 }
+{
+    x * -2
+}
+
+fn small_product(a: i8, b: i8) -> i8
+    requires a >= 0 && a <= 11 && b >= 0 && b <= 11
+    ensures { r => r >= 0 && r <= 121 }
+{
+    a * b
+}
+
+/// `/` rounds toward zero, so halving never moves past zero or away from it.
+fn halve(x: i8) -> i8
+    ensures { r => (x < 0 || (r >= 0 && r <= x)) && (x > 0 || (r <= 0 && r >= x)) }
+{
+    x / 2
+}
+
+/// `%` takes the sign of the left side.
+fn rem3(x: i32) -> i32
+    ensures { r => r > -3 && r < 3 && (x < 0 || r >= 0) && (x > 0 || r <= 0) }
+{
+    x % 3
+}
+
+fn rejoin(x: i64) -> i64
+    ensures { r => r == x }
+{
+    x / 10 * 10 + x % 10
+}
+
+fn minus_seven_halved() -> i8
+    ensures { r => r == -3 }
+{
+    let a: i8 = -7
+    a / 2
+}
+
+fn minus_seven_rest() -> i8
+    ensures { r => r == -1 }
+{
+    let a: i8 = -7
+    a % 2
+}
+
+fn seven_by_minus_two() -> i8
+    ensures { r => r == -3 }
+{
+    let a: i8 = 7
+    a / -2
+}
+
+fn safe_div(a: i8, b: i8) -> i8
+    requires b != 0 && (a > -128 || b != -1)
+    ensures { r => a != 0 || r == 0 }
+{
+    a / b
+}
+
+fn lowest() -> i8
+    ensures { r => r < -127 }
+{
+    -128
+}
+
+fn make_positive(x: i64) -> i64
+    requires x < 0 && x >= -9223372036854775807
+    ensures { r => r > 0 }
+{
+    -x
+}
+
+fn wide_sum(a: i32, b: i32) -> i64
+    ensures { r => r >= -4294967296 && r <= 4294967294 }
+{
+    a.to_i64() + b.to_i64()
+}
+
+fn gap(a: i32, b: i32) -> i64
+    ensures { r => r >= 0 && r <= 4294967295 }
+{
+    if a < b { b.to_i64() - a.to_i64() } else { a.to_i64() - b.to_i64() }
+}
+
+// Shifts and bits
+
+fn low_bits(x: u32) -> u32
+    ensures { r => r <= 15 && r <= x }
+{
+    x & 15
+}
+
+fn either(a: u8, b: u8) -> u8
+    ensures { r => r >= a && r >= b }
+{
+    a | b
+}
+
+fn differing(a: u16, b: u16) -> u16
+    ensures { r => r <= 65535 }
+{
+    a ^ b
+}
+
+fn shift_down(x: u64, n: u64) -> u64
+    requires n < 64
+    ensures { r => r <= x }
+{
+    x >> n
+}
+
+fn shift_up(x: u16, n: u16) -> u16
+    ensures { r => n < 16 || r == 0 }
+{
+    if n >= 16 { return 0 }
+    x << n
+}
+
+fn sign_bits(x: i32) -> i32
+    ensures { r => r >= -2147483648 && r <= 2147483647 }
+{
+    x >> 31
+}
+
+// Lists
+
+fn last_index(v: Vec<u64>) -> u64
+    requires !v.is_empty()
+    ensures { r => r < v.len() }
+{
+    v.len() - 1
+}
+
+fn get_or(v: Vec<u64>, i: u64, d: u64) -> u64
+    ensures { r => i < v.len() || r == d }
+{
+    if i < v.len() { v[i] } else { d }
+}
+
+fn count_big(v: Vec<u64>) -> u64
+    ensures { r => r <= v.len() }
+{
+    let n: u64 = 0
+    for i in 0..v.len() {
+        assert n <= i
+        if v[i] > 9 { n += 1 }
+    }
+    n
+}
+
+fn any_zero(v: Vec<u64>) -> bool
+    ensures { r => !r || v.len() > 0 }
+{
+    for x in v {
+        if x == 0 { return true }
+    }
+    false
+}
+
+fn largest(v: Vec<u32>) -> u32
+    ensures { r => r >= 1 }
+{
+    let m: u32 = 1
+    for x in v {
+        assert m >= 1
+        if x > m { m = x }
+    }
+    m
+}
+
+fn numbers(n: u64) -> Vec<u64>
+    requires n <= 100
+    ensures { r => r.len() == n }
+{
+    let out: Vec<u64> = []
+    for i in 0..n {
+        assert out.len() == i
+        out.push(i)
+    }
+    out
+}
+
+fn with_two(v: Vec<u8>) -> Vec<u8>
+    ensures { r => r.len() == v.len() + 2 }
+{
+    let out = v.clone()
+    out.push(1)
+    out.push(2)
+    out
+}
+
+fn set_first(v: Vec<u64>) -> Vec<u64>
+    requires v.len() > 0
+    ensures { r => r.len() == v.len() }
+{
+    let out = v.clone()
+    out[0] = 7
+    out
+}
+
+fn zeroed(v: Vec<i32>) -> Vec<i32>
+    ensures { r => r.len() == v.len() }
+{
+    let out = v.clone()
+    for i in 0..v.len() {
+        assert out.len() == v.len()
+        out[i] = 0
+    }
+    out
+}
+
+fn third_of_three() -> u64
+    ensures { r => r == 3 }
+{
+    let v: Vec<u64> = [4, 5, 6]
+    let _ = v[2]
+    v.len()
+}
+
+fn slice_middle(s: [u8]) -> u64
+    requires s.len() > 0
+    ensures { r => r < s.len() }
+{
+    let m = s.len() / 2
+    let _ = s[m]
+    m
+}
+
+fn shorter(a: [u8], b: [u8]) -> u64
+    ensures { r => r <= a.len() && r <= b.len() }
+{
+    if a.len() < b.len() { a.len() } else { b.len() }
+}
+
+fn slice_is_empty(s: [i64]) -> bool
+    ensures { r => r == (s.len() == 0) }
+{
+    s.is_empty()
+}
+
+// Enums, Option and match
+
+fn next_light(l: Light) -> Light
+    ensures { r => r != l }
+{
+    match l {
+        .Red => .Green,
+        .Green => .Amber,
+        .Amber => .Red,
+    }
+}
+
+fn wait(l: Light) -> u64
+    ensures { r => r >= 5 && (l != Light.Green || r == 30) }
+{
+    match l {
+        .Red | .Amber => 5,
+        .Green => 30,
+    }
+}
+
+fn longest_side(s: Shape) -> u64
+    ensures { r => r <= 1000 }
+{
+    match s {
+        .Dot => 0,
+        .Square { side } if side <= 1000 => side,
+        .Rect { w, h } if w <= h && h <= 1000 => h,
+        .Rect { w, h } if h < w && w <= 1000 => w,
+        _ => 1000,
+    }
+}
+
+fn sign(x: i32) -> i8
+    ensures { r => (x != 0 || r == 0) && (x >= 0 || r == -1) && (x <= 0 || r == 1) }
+{
+    match x {
+        0 => 0,
+        n if n < 0 => -1,
+        _ => 1,
+    }
+}
+
+fn weekend(day: u8) -> bool
+    ensures { r => r == (day == 6 || day == 7) }
+{
+    match day {
+        6 | 7 => true,
+        _ => false,
+    }
+}
+
+fn as_number(b: bool) -> u8
+    ensures { r => r <= 1 && (r == 1) == b }
+{
+    match b {
+        true => 1,
+        false => 0,
+    }
+}
+
+fn capped(o: Option<u64>) -> u64
+    ensures { r => r <= 100 }
+{
+    let .Some(x) = o else { return 0 }
+    if x > 100 { 100 } else { x }
+}
+
+fn or_seven(o: Option<u64>) -> u64
+    ensures { r => o.is_some() || r == 7 }
+{
+    o ?? 7
+}
+
+fn is_small(o: Option<u64>) -> bool
+    ensures { r => !r || o.is_some() }
+{
+    o is .Some(x) && x < 10
+}
+
+fn bump(o: Option<u8>) -> Option<u8>
+    ensures { r => r.is_some() == o.is_some() }
+{
+    match o {
+        .Some(x) if x < 255 => .Some(x + 1),
+        .Some(x) => .Some(x),
+        .None => .None,
+    }
+}
+
+fn find(v: Vec<u64>, want: u64) -> Option<u64>
+    ensures { r => match r { .Some(i) => i < v.len(), .None => true } }
+{
+    for i in 0..v.len() {
+        if v[i] == want { return .Some(i) }
+    }
+    .None
+}
+
+// Functions that can fail
+
+fn take(a: u64, b: u64) -> u64 fails { Short }
+    ensures { r => r <= a && r + b == a }
+{
+    if b > a { fail Short { by: b - a } }
+    a - b
+}
+
+fn take_twice(a: u64, b: u64) -> u64 fails { Short }
+    ensures { r => r <= a }
+{
+    let left = take(a, b)?
+    take(left, b)?
+}
+
+fn take_or_zero(a: u64, b: u64) -> u64
+    ensures { r => r <= a }
+{
+    take(a, b) ?? 0
+}
+
+fn digit(c: u8) -> u8 fails { Short }
+    ensures { r => r <= 9 }
+{
+    if c < '0' || c > '9' { fail Short { by: 1 } }
+    c - '0'
+}
+
+fn item(v: Vec<u64>, i: u64) -> u64 fails { Short }
+    ensures { r => i < v.len() }
+{
+    if i >= v.len() { fail Short { by: i - v.len() } }
+    v[i]
+}
+
+// f64 passing through
+
+fn count_up(a: Reading) -> Reading
+    requires a.count < 1000
+    ensures { r => r.count == a.count + 1 }
+{
+    Reading { count: a.count + 1, ..a.clone() }
+}
+
+fn choose(a: f64, b: f64, n: u64) -> u64
+    ensures { r => r <= n }
+{
+    if a < b { n } else { 0 }
+}
+
+fn averaged(total: f64, n: u64) -> Reading
+    ensures { r => r.count == n }
+{
+    let v = total * 0.5
+    Reading { value: v, count: n }
+}
+
+// Structs
+
+fn moved(p: Point, d: i32) -> Point
+    requires p.x >= -1000 && p.x <= 1000 && d >= -1000 && d <= 1000
+    ensures { r => r.x == p.x + d && r.y == p.y }
+{
+    let q = p.clone()
+    q.x += d
+    q
+}
+
+fn mirrored(p: Point) -> Point
+    ensures { r => r.x == p.y && r.y == p.x }
+{
+    Point { x: p.y, y: p.x }
+}
+
+// Loops
+
+fn grid(w: u64, h: u64) -> u64
+    requires w <= 10 && h <= 10
+    ensures { r => r <= 100 }
+{
+    let n: u64 = 0
+    for i in 0..w {
+        assert n <= i * 10
+        for j in 0..h {
+            assert n <= i * 10 + j
+            n += 1
+        }
+    }
+    n
+}
+
+fn sum_signed(n: i32) -> i32
+    requires n <= 100
+    ensures { r => r >= 0 }
+{
+    let s: i32 = 0
+    for i in 0..n {
+        assert s >= 0 && s <= i * 100
+        s += i
+    }
+    s
+}
+
+fn count_to(n: u64) -> u64
+    ensures { r => r == n }
+{
+    let i: u64 = 0
+    while i < n {
+        assert i <= n
+        i += 1
+    }
+    i
+}
+
+fn by_threes(n: u64) -> u64
+    requires n <= 1000
+    ensures { r => r >= n && r <= n + 2 }
+{
+    let i: u64 = 0
+    while i < n { i += 3 }
+    i
+}
+
+fn drain(t: i32) -> i32
+    ensures { r => r <= 0 }
+{
+    let left = t
+    while left > 0 { left -= 1 }
+    left
+}
+
+fn halvings(n: u64) -> u64
+    ensures { r => r <= 1 }
+{
+    let x = n
+    while x > 1 { x /= 2 }
+    x
+}
+
+/// The first place where a sorted list reaches `want`.
+fn lower_bound(v: Vec<u64>, want: u64) -> u64
+    ensures { r => r <= v.len() }
+{
+    let lo: u64 = 0
+    let hi = v.len()
+    while lo < hi {
+        assert hi <= v.len()
+        let mid = lo + (hi - lo) / 2
+        if v[mid] < want { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+fn stop_early(v: Vec<u64>) -> u64
+    ensures { r => r <= 5 && r <= v.len() }
+{
+    let i: u64 = 0
+    while i < v.len() {
+        assert i <= 5
+        if i == 5 { break }
+        i += 1
+    }
+    i
+}
+
+// Calls
+
+fn max2(a: i64, b: i64) -> i64
+    ensures { r => r >= a && r >= b && (r == a || r == b) }
+{
+    if a > b { a } else { b }
+}
+
+fn max3(a: i64, b: i64, c: i64) -> i64
+    ensures { r => r >= a && r >= b && r >= c }
+{
+    max2(max2(a, b), c)
+}
+
+fn nth_or_last(v: Vec<u64>, i: u64) -> u64
+    requires v.len() > 0
+{
+    let last = last_index(v)
+    if i < last { v[i] } else { v[last] }
+}
+
+fn capped_then_shifted(o: Option<u64>) -> u64
+    ensures { r => r >= 1 && r <= 101 }
+{
+    capped(o) + 1
+}

@@ -1,0 +1,30 @@
+/// Every contract here is FALSE. If bprove ever prints PROVED for this file, the prover is broken.
+namespace traps
+fn w1(a: u64) -> u64 ensures { r => r > a } { a }
+fn w2(a: u8, b: u8) -> u8 ensures { r => r >= a } { a + b }
+fn w3(a: u64, b: u64) -> u64 requires a <= 9 && b <= 9 ensures { r => r == a * b + 1 } { a * b }
+fn w4(a: u64) -> bool ensures { r => r == true } { a > 3 }
+fn w5(a: u64) -> u64 ensures { r => r != 7 } { if a == 7 { return a }
+ 0 }
+fn w6(a: u64) -> u64 requires a > 0 ensures { r => r < a } { a / 1 }
+fn w7(a: u64) -> u64 requires a <= 5 ensures { r => r <= 5 } { let x = a
+ x = x + 1
+ x }
+fn w8(a: u64) -> u64 ensures { r => r <= 1 } { a % 3 }
+fn w9(a: u64, b: u64) -> u64 ensures { r => r == 0 } { if a > b && b > a { 1 } else { a - a + b } }
+fn w10(n: u64) -> u64 requires n <= 9 ensures { r => r < n } { let s: u64 = 0
+ for i in 0..n { assert s == i
+ s += 1 }
+ s }
+fn w11(n: u64) -> u64 requires n <= 9 ensures { r => r == 0 } { let s: u64 = 0
+ for i in 0..n { s = 1 }
+ s }
+fn w12(n: u64) -> u64 requires n <= 9 { let s: u64 = 5
+ for i in 0..n { assert s <= i
+ s = i }
+ s }
+fn w13(n: u64) -> u64 ensures { r => r == 1 } { let k = n
+ while k > 3 { k -= 1 }
+ k }
+fn w14(n: u64) -> u64 ensures { r => r <= 5 } { for i in 0..n { if i == 6 { return i } }
+ 0 }
