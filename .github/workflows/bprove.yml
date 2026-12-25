@@ -40,4 +40,7 @@ jobs:
       - name: Unit tests
         run: blood test "bprove.*"
       - name: Contracts
-        run: ANTT_HOME=$HOME/rattle/antt BPROVE=$RUNNER_TEMP/bprove bash apps/bprove/check-contracts.sh
+        run: |
+          export ANTT_HOME=$HOME/rattle/antt BPROVE=$RUNNER_TEMP/bprove
+          bash apps/bprove/prove-refuses.sh
+          bash apps/bprove/check-contracts.sh

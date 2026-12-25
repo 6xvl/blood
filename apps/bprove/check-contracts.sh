@@ -2,7 +2,7 @@
 # usage: apps/bprove/check-contracts.sh [--update]   every contract file must get the verdicts in contracts/expected.txt
 # A trap that becomes PROVED is a soundness bug. --update rewrites the file: read its diff before committing.
 set -euo pipefail
-cd "$(dirname "$0")"
+CDPATH= cd -- "$(dirname -- "$0")"
 got=$(mktemp); trap 'rm -f "$got"' EXIT
 for f in contracts/*.blood; do
   [ "$f" = contracts/package.blood ] && continue

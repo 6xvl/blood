@@ -18,9 +18,9 @@ fn bad_average(a: u64, b: u64) -> u64
 ```
 
 ```
-PROVED       average (line 11): 14 checks
-BROKEN       bad_average (line 32)
-             line 35: `+` does not overflow, when a = 18446744073709551615, b = 1
+PROVED       average (line 1): 14 checks
+BROKEN       bad_average (line 7)
+             line 10: `+` does not overflow, when a = 18446744073709551615, b = 1
 ```
 
 It walks every path of a function and turns each thing that could go wrong into a small theorem: a broken contract, overflow,
@@ -65,8 +65,11 @@ out of reach: of the 588 functions it looks at in Blood's standard library, 11 a
 - The translation from Blood to theorems is hand-written and is not itself proved. A mistake there could accept a false contract.
 - `contracts/` holds true and deliberately false contracts, including holes that earlier versions had. `check-contracts.sh`
   compares every verdict with `expected.txt` on each commit.
-- `fuzz.py` writes random functions, runs the proved ones natively and looks for one that breaks. @FUZZ@
-- It assumes the file passes `blood check`; `prove.sh` runs that first.
+- `fuzz.py` writes random functions, runs the proved ones natively and looks for one that breaks. In five runs
+  on this version (seeds 5150, 7331, 8448, 606 and 707) it proved 2,070 functions and none broke. It never generates lists of
+  structs, nested enums, slices, `f32` or `match` on tuples. To run it: `BPROVE=~/.local/bin/bprove
+  ANTT_HOME=/path/to/rattle/antt python3 apps/bprove/fuzz.py 300 1 4`.
+- It assumes that the file passes `blood check`. `prove.sh` runs that first, and `prove-refuses.sh` tests that it can't be skipped.
 
 ## Credit
 

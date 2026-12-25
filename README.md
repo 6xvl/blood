@@ -16,6 +16,10 @@
 
 https://github.com/user-attachments/assets/57507bdd-90f0-4909-9957-9301376fa681
 
+> [!NOTE]
+> **This is an unofficial fork of [anomalyco/blood](https://github.com/anomalyco/blood)**, not made or endorsed by the Blood team.
+> It adds [`bprove`](apps/bprove/README.md), which proves `requires` and `ensures` contracts before a program runs. Everything else is Blood v0.0.23.
+
 > [!WARNING]
 > **Blood is early pre-alpha and will change a lot, with no backward compatibility before 1.0.**
 > The ownership checker has [known gaps](.github/SECURITY.md#what-blood-does-and-doesnt-protect). The cryptography and TLS are unaudited. **Do not use them in production.**
