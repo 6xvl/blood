@@ -1,0 +1,116 @@
+/// usage: bprove FILE.blood..     each inside a Blood package, with `blood` on PATH
+///
+/// $ANTT_HOME names the antt folder of a built Rattle checkout, $BPROVE_WORK a folder for saved proofs. $BPROVE_CHECKED says
+/// that the files have already passed `blood check`.
+/// Exit status: 0 when every contract is proved, 1 when one isn't, 2 when there are no verdicts.
+namespace bprove
+
+/// Why nothing can be said about any file.
+pub struct NoVerdicts { pub why: str }
+
+priv fn under(dir: str, names: [str]) -> str {
+    let out = dir.clone()
+    for n in names { out = std.path.join_in(std.path.host_flavor(), out, n) }
+    out
+}
+
+/// The AnTT project that the theorems are checked in.
+pub fn project(home: str) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"name\": \"vc\", \"mounts\": {\"std\": ")
+    std.json.push_str(mut out, under(home, ["lib"]))
+    out.push_str(", \"native\": ")
+    std.json.push_str(mut out, under(home, ["lib", "native"]))
+    out.push_str("}, \"native-extensions\": [\"nat\"]}")
+    out.to_str()?
+}
+
+/// A file and the text that its verdicts are about: the disk is not read again after `blood check`.
+pub struct Source { pub path: str, pub text: str }
+
+/// The real absolute path of something that is there.
+priv fn real(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p = std.sys.Fs.resolve(path)?
+    let _ = std.sys.Fs.stat(p)?
+    p
+}
+
+/// bprove doesn't check types or ownership, so a verdict on code that Blood refuses would mean nothing. The file is named, not
+/// just its folder: Blood then also refuses one that no package loads.
+priv fn blood_accepts(file: str) needs { std.sys.Process } fails { std.sys.IoError, NoVerdicts } {
+    let cmd = std.sys.command("blood")
+    cmd.args = ["check", file.clone()]
+    cmd.cwd = std.path.parent_in(std.path.host_flavor(), file) ?? ""
+    let out = std.sys.Process.run_status(cmd)?
+    if !(out.status is .Code { code: 0 }) { fail NoVerdicts { why: "${out.stdout}${out.stderr}\n$file must pass blood check first" } }
+}
+
+/// The report on `files`, and whether everything in them is proved.
+pub fn verdicts(files: Vec<str>) -> (str, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed, NoVerdicts } {
+    if files.is_empty() { fail NoVerdicts { why: "usage: bprove FILE.blood.." } }
+    let paths: Vec<str> = []
+    for f in files { paths.push(real(f)?) }
+    let .Some(named) = std.sys.Env.var_non_empty("ANTT_HOME") else {
+        fail NoVerdicts { why: "ANTT_HOME must name the antt folder of a built github.com/anthropics/rattle checkout" }
+    }
+    let home = std.sys.Fs.resolve(named)?
+    let antt = real(under(home, ["target", "release", if std.os.windows() { "antt.exe" } else { "antt" }]))?
+    let work = match std.sys.Env.var_non_empty("BPROVE_WORK") {
+        .Some(w) => w,
+        .None => match std.sys.cache_dir() {
+            .Some(d) => under(d, ["bprove"]),
+            .None => fail NoVerdicts { why: "BPROVE_WORK must name a folder: this user has no cache folder" },
+        },
+    }
+    std.sys.Fs.make_dir_all(under(work, ["src"]))?
+    let dir = real(work)?
+    // One run at a time per folder: two would check each other's theorems. The system drops the lock when its holder dies.
+    std.sys.Fs.with_lock(under(dir, ["lock"]), .Exclusive, || {
+        let sources: Vec<Source> = []
+        for p in paths { sources.push(Source { path: p.clone(), text: std.sys.Fs.read_text(p)? }) }
+        if std.sys.Env.var_non_empty("BPROVE_CHECKED") is .None {
+            for p in paths { blood_accepts(p)? }
+            // A file that was saved meanwhile may not be the one that Blood accepted.
+            for s in sources {
+                if std.sys.Fs.read_text(s.path)? != s.text { fail NoVerdicts { why: "${s.path} changed while blood check read it" } }
+            }
+        }
+        std.sys.write_text(under(dir, ["antt-project.json"]), project(home)?)?
+        prove_all(antt, dir, sources)?
+    })?
+}
+
+/// 0 or 1 when a run of bprove gave its verdicts. A crash can also end with 1, so the closing count must be there.
+pub fn status_of(out: std.sys.Output) -> Option<u8> {
+    if !out.stdout.ends_with(" not supported\n") { return .None }
+    match out.status { .Code { code } if code <= 1 => .Some(code), _ => .None }
+}
+
+/// The work is done in a second process, so that a crash there, even of the stack, still ends with 2.
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let why = try {
+        if !args.is_empty() && args[0] == "--in-child" {
+            let files: Vec<str> = []
+            for i in 1..args.len() { files.push(args[i].clone()) }
+            let (said, proved) = verdicts(files)?
+            std.sys.Stdio.write_out(said)?
+            return if proved { 0 } else { 1 }
+        }
+        let cmd = std.sys.command(std.sys.Process.self_path()?)
+        cmd.args = ["--in-child"]
+        for a in args { cmd.args.push(a.clone()) }
+        let out = std.sys.Process.run_status(cmd)?
+        if status_of(out) is .Some(code) {
+            std.sys.Stdio.write_out(out.stdout)?
+            return code
+        }
+        if out.status is .Code { code: 2 } { out.stderr.trim().clone() } else { "${out.stderr}bprove stopped early (${out.status}): no verdicts" }
+    } catch {
+        NoVerdicts { why } => "$why: no verdicts",
+        std.Malformed { .. } => "a file isn't UTF-8: no verdicts",
+        std.sys.IoError { kind, path } => "$path: ${kind.message()}: no verdicts",
+    }
+    let _ = try std.sys.Stdio.write_err_bytes("$why\n")
+    2
+}

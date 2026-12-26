@@ -12,6 +12,8 @@ permissions:
 env:
   BLOOD: 0.0.23
   RATTLE: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+  # The original doesn't build on Windows. This is the Rattle Foundation's port of it, v0.1.0-preview.3.
+  RATTLE_WINDOWS: 5e4eded2ac5599c3f13a62d70219694c4853e85e
 
 jobs:
   contracts:
@@ -42,5 +44,44 @@ jobs:
       - name: Contracts
         run: |
           export ANTT_HOME=$HOME/rattle/antt BPROVE=$RUNNER_TEMP/bprove
+          bash apps/bprove/prove-refuses.sh
+          bash apps/bprove/check-contracts.sh
+
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 120
+    steps:
+      - run: git config --global core.autocrlf false && git config --global core.longpaths true
+        shell: cmd
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        shell: pwsh
+        run: |
+          ./tools/install/install.ps1 -Version $env:BLOOD -InstallRoot "$env:RUNNER_TEMP\blood" -NoPathUpdate
+          "$env:RUNNER_TEMP\blood\bin" >> $env:GITHUB_PATH
+      - name: Restore AnTT
+        id: antt
+        uses: actions/cache@v4
+        with:
+          path: ~/rattle
+          key: antt-${{ runner.os }}-${{ env.RATTLE_WINDOWS }}
+      - name: Build AnTT
+        if: steps.antt.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          git init -q ~/rattle && cd ~/rattle
+          git config core.symlinks true   # part of AnTT's library is links
+          git fetch -q --depth 1 https://github.com/rattle-foundation/rattle "$RATTLE_WINDOWS" && git checkout -q FETCH_HEAD
+          cd antt && cargo build --release --bin antt
+      - name: Build bprove and run its unit tests
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          blood build bprove.main -o "%RUNNER_TEMP%\bprove" || exit /b 1
+          blood test "bprove.*"
+      - name: Contracts
+        shell: bash
+        run: |
+          export ANTT_HOME="$(cygpath -w ~/rattle/antt)" BPROVE="$(cygpath -u "$RUNNER_TEMP")/bprove.exe"
           bash apps/bprove/prove-refuses.sh
           bash apps/bprove/check-contracts.sh

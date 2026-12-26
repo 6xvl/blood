@@ -29,12 +29,24 @@ checker of Rattle, must prove each theorem. A function counts as proved only whe
 
 ## Use
 
-You need Blood 0.0.23, and AnTT built from Rattle commit `3237c14` (`cd antt && cargo build --release --bin antt`). On Linux:
+You need Blood 0.0.23, and AnTT built from Rattle commit `3237c14` (`cd antt && cargo build --release --bin antt`). `ANTT_HOME`
+names that `antt` folder. That commit does not build on Windows. There, build the same folder of the
+[Rattle Foundation's port](https://github.com/rattle-foundation/rattle) at commit `5e4eded` (v0.1.0-preview.3) instead, in a
+"x64 Native Tools" prompt. Clone it with `git clone -c core.symlinks=true` and Developer Mode on, since part of its library is
+links. It is a
+community project without an outside audit, and more than a port: it also accepts some recursive definitions that the original
+refuses, and changes the kernel a little. Compared with the original on 254 theorem sets and AnTT's library and test files, its
+verdicts differed on five files only, and the original's kernels accepted the finished proofs of those five.
 
 ```sh
-blood build bprove.main -o ~/.local/bin/bprove
-ANTT_HOME=/path/to/rattle/antt apps/bprove/prove.sh file.blood     # a file inside a Blood package
+blood build bprove.main -o bprove          # bprove.exe on Windows
+export ANTT_HOME=/path/to/rattle/antt      # PowerShell: $env:ANTT_HOME = "C:\path\to\rattle\antt"
+./bprove file.blood                        # a file inside a Blood package
 ```
+
+It keeps saved proofs in `bprove` in your cache folder (`~/.cache`, or `%LOCALAPPDATA%` on Windows); `BPROVE_WORK` names another
+one. Runs that share it wait for each other. Every file must pass `blood check` first, which bprove runs itself, unless
+`BPROVE_CHECKED` says that this was done.
 
 | Verdict | Meaning |
 |---|---|
@@ -47,7 +59,7 @@ ANTT_HOME=/path/to/rattle/antt apps/bprove/prove.sh file.blood     # a file insi
 | `NO CHECKS` | there was nothing to prove |
 | `UNSUPPORTED` | it uses something bprove doesn't model |
 
-Exit status: 0 when everything is proved, 1 when something isn't, 2 when there are no verdicts.
+Exit status: 0 when everything is proved, 1 when something isn't, 2 when there are no verdicts, for whatever reason.
 
 A loop needs its invariant as `assert`s at the start of its body.
 
@@ -64,12 +76,12 @@ out of reach: of the 588 functions it looks at in Blood's standard library, 11 a
 
 - The translation from Blood to theorems is hand-written and is not itself proved. A mistake there could accept a false contract.
 - `contracts/` holds true and deliberately false contracts, including holes that earlier versions had. `check-contracts.sh`
-  compares every verdict with `expected.txt` on each commit.
+  compares every verdict with `expected.txt` on each commit, on Linux and Windows.
 - `fuzz.py` writes random functions, runs the proved ones natively and looks for one that breaks. In five runs
   on this version (seeds 5150, 7331, 8448, 606 and 707) it proved 2,070 functions and none broke. It never generates lists of
-  structs, nested enums, slices, `f32` or `match` on tuples. To run it: `BPROVE=~/.local/bin/bprove
+  structs, nested enums, slices, `f32` or `match` on tuples. To run it: `BPROVE=$PWD/bprove
   ANTT_HOME=/path/to/rattle/antt python3 apps/bprove/fuzz.py 300 1 4`.
-- It assumes that the file passes `blood check`. `prove.sh` runs that first, and `prove-refuses.sh` tests that it can't be skipped.
+- It assumes that the file passes `blood check`. It runs that first, and `prove-refuses.sh` tests that nothing gets past it.
 
 ## Credit
 

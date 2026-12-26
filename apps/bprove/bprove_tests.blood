@@ -138,3 +138,128 @@ test "a refusal is matched to its own goal only" {
     assert said_of(said, "g1").contains("7") && !said_of(said, "g1").contains("9")
     assert said_of(said, "g12").contains("9") && said_of(said, "g2").is_empty()
 }
+
+fn answer(status: std.sys.Exit, stdout: str) -> str {
+    try { answer_of(std.sys.Output { status, stdout: stdout.clone(), stderr: "" })? } catch { NoVerdicts { .. } => "none" }
+}
+
+test "only a refusal that names the file counts as AnTT's answer" {
+    assert answer(.Code { code: 0 }, "") == ""
+    assert answer(.Code { code: 1 }, "src/Lib.antt:5:2: No: in `g1`: x").contains("in `g1`")
+    assert said_of(answer(.Code { code: 1 }, "src\\Lib.antt:5:2: No: in `g1`: x"), "g1") != ""
+    assert answer(.Code { code: 3 }, "src/Lib.antt: step-limit").contains("step-limit")
+    assert answer(.Code { code: 1 }, "") == "none" && answer(.Code { code: 2 }, "src/Lib.antt") == "none"
+    assert answer(.Code { code: 101 }, "src/Lib.antt") == "none" && answer(.Signal { number: 11 }, "src/Lib.antt") == "none"
+}
+
+fn done(status: std.sys.Exit, stdout: str) -> Option<u8> {
+    status_of(std.sys.Output { status, stdout: stdout.clone(), stderr: "" })
+}
+
+test "only a run with its closing count has a status" {
+    let whole = "1 of 1 proved, 0 broken, 0 not supported\n"
+    assert done(.Code { code: 0 }, whole) == .Some(0) && done(.Code { code: 1 }, whole) == .Some(1)
+    assert done(.Code { code: 1 }, "  PROVED       f\n").is_none() && done(.Code { code: 0 }, "").is_none()
+    assert done(.Code { code: 2 }, whole).is_none() && done(.Signal { number: 11 }, whole).is_none()
+}
+
+test "the project file escapes its paths" {
+    let text = project("C:\\a \"b\"\\\u{e9}")?
+    let sep = if std.os.windows() { "\\\\" } else { "/" }
+    assert text == "{\"name\": \"vc\", \"mounts\": {\"std\": \"C:\\\\a \\\"b\\\"\\\\\u{e9}${sep}lib\", \"native\": \"C:\\\\a \\\"b\\\"\\\\\u{e9}${sep}lib${sep}native\"}, \"native-extensions\": [\"nat\"]}"
+}
+
+/// `blood` and `antt` as `mode` wants them. Writes what `blood` was asked to the file `asked`.
+layer Tools(mode: str): std.sys.Process needs { std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let code: u8 = 0
+        let said = ""
+        if cmd.program == "blood" {
+            std.sys.write_text(at("asked"), "${cmd.cwd}|${std.text.join(cmd.args, "|")}")?
+            if mode == "refused" { code = 1 }
+            if mode == "edited" { std.sys.write_text(at("a.blood"), "namespace t\nfn f() -> str { 5 }\n")? }
+        } else if cmd.args[0] == "check" {
+            if mode == "edited later" { std.sys.write_text(at("a.blood"), "namespace t\nfn g() -> str { 5 }\n")? }
+            let text = std.sys.Fs.read_text("${cmd.cwd}/src/Lib.antt") ?? ""
+            if text.contains("bad :") && mode != "yes" { code = 1; said = "src/Lib.antt:4:1: No: in `bad`: x" }
+            // The first goal says that no input meets `requires`: false for these files.
+            if text.contains("g0 :") { code = if mode == "crash" { 101 } else { 1 }; said = "src/Lib.antt:4:1: No: in `g0`: x" }
+        }
+        std.sys.Output { status: .Code { code }, stdout: said, stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "bprove" }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+/// `name` in the only folder of these tests.
+fn at(name: str) -> str { if std.os.windows() { "C:\\w\\$name" } else { "/w/$name" } }
+
+fn env(checked: str) -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.from([("ANTT_HOME", at("antt")), ("BPROVE_WORK", at("work")), ("BPROVE_CHECKED", checked.clone())])?
+}
+
+const SMALL: str = "namespace t\nfn f(a: u64) -> u64 ensures { r => r == a } { a }\n"
+
+/// What `bprove a.blood` says, or why it says nothing, and what `blood` was asked.
+fn whole_run(src: str) -> (str, str) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let said = try {
+        let sep = if std.os.windows() { "\\" } else { "/" }
+        let bin = "${at("antt")}${sep}target${sep}release"
+        std.sys.Fs.make_dir_all(bin)?
+        std.sys.write_text("$bin$sep${if std.os.windows() { "antt.exe" } else { "antt" }}", "")?
+        std.sys.write_text(at("a.blood"), src)?
+        let (text, proved) = verdicts([at("a.blood")])?
+        "$proved $text"
+    } catch {
+        NoVerdicts { why } => "none: $why",
+        std.Malformed { .. } => "malformed",
+        std.sys.IoError { kind, path } => "$path: ${kind.message()}",
+    }
+    (said, std.sys.Fs.read_text(at("asked")) ?? "")
+}
+
+test "blood check comes first, on the file's own path and from its folder" {
+    let want = ""
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env("")?), Tools("fine") } {
+        let (said, asked) = whole_run(SMALL)
+        assert said.starts_with("true ") && said.contains("  PROVED       f (line 2)")
+        assert said.ends_with("\n1 of 1 proved, 0 broken, 0 not supported\n")
+        // The file system of these tests writes `/` on Windows too.
+        assert asked.replace("\\", "/") == if std.os.windows() { "C:/w|check|C:/w/a.blood" } else { "/w|check|/w/a.blood" }
+        want = said
+    }
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env("")?), Tools("fine") } {
+        assert whole_run(SMALL.replace("\n", "\r\n")).0 == want
+    }
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env("")?), Tools("refused") } {
+        let (said, _) = whole_run(SMALL)
+        assert said.starts_with("none: ") && said.contains("must pass blood check first")
+    }
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env("1")?), Tools("refused") } {
+        let (said, asked) = whole_run(SMALL)
+        assert said == want && asked == ""
+    }
+}
+
+test "the verdicts are about the text that blood check read" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env("")?), Tools("edited") } {
+        let (said, _) = whole_run(SMALL)
+        assert said.starts_with("none: ") && said.contains("changed while blood check read it")
+    }
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env("")?), Tools("edited later") } {
+        assert whole_run(SMALL).0.contains("  PROVED       f (line 2)")
+    }
+}
+
+test "an AnTT that crashes or accepts everything gives no verdicts" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env("")?), Tools("crash") } {
+        let (said, _) = whole_run(SMALL)
+        assert said.starts_with("none: ") && said.contains("AnTT stopped early")
+    }
+    provide { std.sys.MemFs, std.sys.Env.Fixed(env("")?), Tools("yes") } {
+        assert whole_run(SMALL).0 == "none: AnTT self-test failed"
+    }
+}

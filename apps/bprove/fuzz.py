@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Hunts for soundness bugs in bprove. On Linux, with blood on PATH and ANTT_HOME and BPROVE set as for prove.sh:
+"""Hunts for soundness bugs in bprove. On Linux, with blood on PATH, ANTT_HOME set, and BPROVE naming the built prover:
 
     python3 apps/bprove/fuzz.py PROGRAMS SEED FUNCTIONS_PER_FILE [WORK_FOLDER]
     python3 apps/bprove/fuzz.py --selftest [WORK_FOLDER]     the detector must catch a lying prover
 
 Each program is one file of random Blood functions with contracts. The contracts come from running the
 function in a small Python interpreter, but only native runs decide whether a verdict is wrong.
-Options: --prover SCRIPT replaces prove.sh, --jobs N (default 3), --only N runs just program N of the seed,
+Options: --jobs N (default 3), --only N runs just program N of the seed,
 --preflight stops after the checks that come before every run and need no prover.
 Exit status: 0 clean (no wrong verdict, no lost program, something PROVED was run natively), 1 a wrong
 verdict, 2 not clean for another reason, which the last lines name.
@@ -1737,21 +1737,18 @@ def give_up(why):
 
 
 def pin(args):
-    """Copy the prover and its script, so that replacing either during a run changes nothing in it."""
+    """Copy the prover, so that replacing it during a run changes nothing in it."""
     folder = f"{args.work}/tool"
     os.makedirs(folder, exist_ok=True)
     tool = os.environ.get("BPROVE") or shutil.which("bprove") or give_up("set BPROVE to the built prover")
     for _ in range(20):
         before = fingerprint(tool)
-        shutil.copy(args.prover, f"{folder}/prove.sh")
         if before != "missing": shutil.copy(tool, f"{folder}/bprove")
         if before == fingerprint(tool) == fingerprint(f"{folder}/bprove"): break
         time.sleep(1)
     else: give_up("the bprove binary is missing or keeps changing")
-    with open(f"{folder}/prove.sh") as f: script = f.read()
-    os.environ["BPROVE"] = f"{folder}/bprove"
     os.environ["BPROVE_CHECKED"] = "1"  # every program has been through `blood check` by then
-    args.pinned = f"{folder}/prove.sh"
+    args.pinned = f"{folder}/bprove"
     return before
 
 
@@ -1759,7 +1756,7 @@ def prove(prover, path, fns, work, secs=PROVE_SECS):
     """({name: (verdict, details)}, "" or why verdicts are missing)."""
     with open(path, "w") as f: f.write("namespace gen\n" + DECLS + "".join(f.source() for f in fns))
     os.makedirs(work, exist_ok=True)
-    code, out, err = command(["bash", prover, path], secs, env=dict(os.environ, BPROVE_WORK=work), cwd=os.path.dirname(HERE))
+    code, out, err = command([prover, path], secs, env=dict(os.environ, BPROVE_WORK=work), cwd=os.path.dirname(HERE))
     got, name = {}, None
     for line in out.split("\n"):
         m = VERDICT.match(line)
@@ -1982,7 +1979,6 @@ def save_error(args, n, fns, e, seed=None, early=0.25, feats=None):
     replay = f"python3 {HERE}/fuzz.py {args.count} {seed} {args.functions} {args.folder} --only {n}"
     if args.feature: replay += f" --feature {args.feature}"
     if early != 0.25 or feats != args.feature: replay = f"python3 {HERE}/fuzz.py --preflight"
-    elif args.prover != f"{HERE}/prove.sh": replay += f" --prover {args.prover}"
     trace = "".join(traceback.format_exception(e))
     with open(f"{folder}/source.blood", "w") as f: f.write(text_of(fns))
     with open(f"{folder}/error.txt", "w") as f: f.write(f"seed {seed}, program {n}, {args.functions} functions, early exits {early}\nreplay: {replay}\n\n{trace}")
@@ -2085,7 +2081,8 @@ def program(n, fns, args, slots, tally, bugs):
 
 # ---------------------------------------------------------------- does the detector work?
 
-LIAR = r"""for f in "$@"; do echo "$f"
+LIAR = r"""#!/usr/bin/env bash
+for f in "$@"; do echo "$f"
 sed -n 's/^fn \([pg]_[a-z0-9_]*\)(.*/  PROVED       \1 (line 1): 1 checks/p; s/^fn \(i_[a-z0-9_]*\)(.*/  IMPOSSIBLE   \1 (line 1): no input meets its `requires`, so nothing is proved/p; s/^fn \(n_[a-z0-9_]*\)(.*/  NO CHECKS    \1 (line 1)/p' "$f"
 sed -n 's/^fn \(b_[a-z0-9_]*\)(.*/  BROKEN       \1 (line 1)\n               line 1: `+` does not overflow, when a = 255/p' "$f"
 done
@@ -2153,6 +2150,7 @@ def selftest(work, quick=False):
     for f in fns: f.recursive = "_rec" in f.name
     liar = f"{work}/liar.sh"
     with open(liar, "w") as f: f.write(LIAR)
+    os.chmod(liar, 0o755)
     binary, said, _ = build(f"{work}/selftest", fns)
     if not binary:
         print("selftest: does not compile\n" + said)
@@ -2241,7 +2239,6 @@ def main():
     ap.add_argument("seed", nargs="?", type=int, default=1)
     ap.add_argument("functions", nargs="?", type=int, default=6)
     ap.add_argument("work", nargs="?", default="~/.cache/bprove-fuzz")
-    ap.add_argument("--prover", default=f"{HERE}/prove.sh")
     ap.add_argument("--jobs", type=int, default=3)
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--only", type=int, metavar="N")
@@ -2251,7 +2248,7 @@ def main():
     args = ap.parse_args()
     for s in (signal.SIGTERM, signal.SIGINT): signal.signal(s, stop)
     args.work = os.path.abspath(os.path.expanduser(args.programs if args.selftest and args.programs else args.work))
-    args.prover, args.folder = os.path.abspath(args.prover), args.work
+    args.folder = args.work
     # Everything this script writes lives in one folder of its own.
     args.work += "/work"
     if disk_low():

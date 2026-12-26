@@ -1,6 +1,4 @@
-/// usage: bprove WORKDIR FILE.blood..     WORKDIR is an AnTT project; $ANTT names the checker
-///
-/// Exit status: 0 when every contract is proved, 1 when one isn't, 2 when it could not run.
+/// Turns the contracts of a file into theorems, has AnTT check them, and words the verdicts.
 namespace bprove
 
 pub struct Report {
@@ -43,19 +41,22 @@ pub const BOTH: str = "first_of (omega, grind)"
 
 pub const HEADER: str = "from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌-◌, ◌<◌, ◌≤◌\nfrom std.Path use ◌≡◌\n\n"
 
-/// "" when AnTT accepts this text, else what it said. Only exit status 0 counts.
-fn check(c: Checker, text: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+/// "" when AnTT accepted, else what it said. It ends with 1 for a refusal and 3 for a limit it met, and then names the file.
+/// Anything else is a crash, which says nothing about the theorems.
+pub fn answer_of(out: std.sys.Output) -> str fails { NoVerdicts } {
+    let said = "${out.stdout}\n${out.stderr}".replace("src\\Lib.antt", "src/Lib.antt")
+    if out.status is .Code { code: 0 } { return "" }
+    let refused = out.status is .Code { code: 1 } || out.status is .Code { code: 3 }
+    if refused && said.contains("src/Lib.antt") { return "refused $said" }
+    fail NoVerdicts { why: "$said\nAnTT stopped early (${out.status})" }
+}
+
+fn check(c: Checker, text: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, NoVerdicts } {
     std.sys.write_text("${c.dir}/src/Lib.antt", "$HEADER$text")?
     let cmd = std.sys.command(c.antt)
     cmd.args = ["check", "--no-cache", "src"]
     cmd.cwd = c.dir.clone()
-    try {
-        let _ = std.sys.Process.run(cmd)?
-        ""
-    } catch {
-        std.sys.Nonzero { output } => "refused ${output.stdout}\n${output.stderr}",
-        _ => ?,
-    }
+    answer_of(std.sys.Process.run_status(cmd)?)?
 }
 
 /// Goals per AnTT run: starting it costs far more than one more goal.
@@ -79,7 +80,7 @@ pub fn said_of(said: str, name: str) -> str {
 
 /// Which of `goals` are impossible. A refusal only drops goals from the next run: a goal counts as
 /// proved when a run holding it had nothing refused.
-fn decide(mut c: Checker, goals: Vec<Goal>) -> Vec<bool> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+fn decide(mut c: Checker, goals: Vec<Goal>) -> Vec<bool> needs { std.sys.Fs, std.sys.Process } fails { NoVerdicts, std.sys.IoError } {
     let ok: Vec<bool> = []
     let seals: Vec<str> = []
     let open: Vec<u64> = []
@@ -124,7 +125,7 @@ fn decide(mut c: Checker, goals: Vec<Goal>) -> Vec<bool> needs { std.sys.Fs, std
 }
 
 /// What AnTT says against each of `goals` when asked with `by` alone.
-fn objections(c: Checker, goals: Vec<Goal>, by: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+fn objections(c: Checker, goals: Vec<Goal>, by: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { NoVerdicts, std.sys.IoError } {
     let out: Vec<str> = []
     let from: u64 = 0
     while from < goals.len() {
@@ -192,7 +193,7 @@ fn read(src: str, tree: blood.Surface, item: blood.SurfaceItem) -> Reading {
 }
 
 /// Fill in every report, asking AnTT about the whole file at once.
-fn examine(mut c: Checker, src: str, tree: blood.Surface, mut all: Vec<Reading>) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+fn examine(mut c: Checker, src: str, tree: blood.Surface, mut all: Vec<Reading>) needs { std.sys.Fs, std.sys.Process } fails { NoVerdicts, std.sys.IoError } {
     let goals: Vec<Goal> = []
     for k in 0..all.len() {
         all[k].starts = goals.len()
@@ -246,14 +247,10 @@ fn examine(mut c: Checker, src: str, tree: blood.Surface, mut all: Vec<Reading>)
     }
 }
 
-fn prove_file(mut c: Checker, path: str, mut tally: Tally) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
-    let src = std.sys.Fs.read_text(path)?
+fn prove_file(mut c: Checker, file: Source, mut tally: Tally, mut out: str) needs { std.sys.Fs, std.sys.Process } fails { NoVerdicts, std.sys.IoError, std.Malformed } {
+    let Source { path, text: src } = file
     let tree = try { blood.parse(src)? } catch {
-        blood.Rejected { .. } => {
-            std.sys.Stdio.write_out("$path: does not parse; run `blood check` first\n")?
-            tally.total += 1
-            return
-        },
+        blood.Rejected { .. } => fail NoVerdicts { why: "$path does not parse; run `blood check` first" },
     }
     let all: Vec<Reading> = []
     // Contracted functions first, then whatever they call.
@@ -262,11 +259,11 @@ fn prove_file(mut c: Checker, path: str, mut tally: Tally) needs { std.sys.Fs, s
     let members: Vec<str> = []
     for m in tree.members { if !m.contracts.is_empty() { members.push(m.name.clone()) } }
     if todo.is_empty() && members.is_empty() { return }
-    std.sys.Stdio.write_out("$path\n")?
+    out.push("$path\n")
     for m in members {
         tally.total += 1
         tally.skipped += 1
-        std.sys.Stdio.write_out("  UNSUPPORTED  $m\n               contracts inside an impl or trait are not modelled\n")?
+        out.push("  UNSUPPORTED  $m\n               contracts inside an impl or trait are not modelled\n")
     }
     let k: u64 = 0
     while k < todo.len() {
@@ -297,49 +294,45 @@ fn prove_file(mut c: Checker, path: str, mut tally: Tally) needs { std.sys.Fs, s
         tally.total += 1
         if !r.skipped.is_empty() {
             tally.skipped += 1
-            std.sys.Stdio.write_out("  UNSUPPORTED  $head\n               ${r.skipped}\n")?
+            out.push("  UNSUPPORTED  $head\n               ${r.skipped}\n")
         } else if r.impossible {
-            std.sys.Stdio.write_out("  IMPOSSIBLE   $head: no input meets its `requires`, so nothing is proved\n")?
+            out.push("  IMPOSSIBLE   $head: no input meets its `requires`, so nothing is proved\n")
         } else if !r.broken.is_empty() {
             if refuted { tally.refuted += 1 }
-            std.sys.Stdio.write_out(if refuted { "  BROKEN       $head\n" } else { "  NOT PROVED   $head\n" })?
-            for b in r.broken { std.sys.Stdio.write_out("               ${b.replace("BROKEN ", "")}\n")? }
+            out.push(if refuted { "  BROKEN       $head\n" } else { "  NOT PROVED   $head\n" })
+            for b in r.broken { out.push("               ${b.replace("BROKEN ", "")}\n") }
         } else if weak.contains(r.name) {
-            std.sys.Stdio.write_out("  CONDITIONAL  $head: ${r.goals} checks proved, but it calls something unproved\n")?
+            out.push("  CONDITIONAL  $head: ${r.goals} checks proved, but it calls something unproved\n")
         } else if endless.contains(r.name) {
             let why = if !r.endless.is_empty() { r.endless.clone() } else { "it, or something it calls, may never return" }
-            std.sys.Stdio.write_out("  IF IT ENDS   $head: ${r.goals} checks proved, but $why\n")?
+            out.push("  IF IT ENDS   $head: ${r.goals} checks proved, but $why\n")
         } else if r.goals == 0 {
             // Nothing had to hold, so there is nothing to call proved.
-            std.sys.Stdio.write_out("  NO CHECKS    $head\n")?
+            out.push("  NO CHECKS    $head\n")
         } else {
             tally.proved += 1
-            std.sys.Stdio.write_out("  PROVED       $head: ${r.goals} checks\n")?
+            out.push("  PROVED       $head: ${r.goals} checks\n")
         }
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.sys.Nonzero } {
-    let a = std.os.args()
-    if a.len() < 2 {
-        std.sys.Stdio.write_out("usage: bprove WORKDIR FILE.blood..\n")?
-        return 2
-    }
-    let antt = std.sys.Env.var("ANTT") ?? "antt"
+/// The verdicts on `files`, already accepted by Blood, and whether all is proved. `dir` holds the AnTT project and the saved proofs.
+fn prove_all(antt: str, dir: str, files: Vec<Source>) -> (str, bool) needs { std.sys.Fs, std.sys.Process } fails { NoVerdicts, std.sys.IoError, std.Malformed } {
     let ask = std.sys.command(antt)
     ask.args = ["--version"]
-    let c = Checker { antt: antt.clone(), dir: a[0].clone(), build: std.sys.Process.run(ask)?.stdout.trim().clone() }
-    std.sys.Fs.make_dir_all("${a[0]}/src")?
-    c.ledger = std.sys.Fs.read_text("${a[0]}/proved") ?? ""
+    let told = std.sys.Process.run_status(ask)?
+    if !(told.status is .Code { code: 0 }) { fail NoVerdicts { why: "AnTT does not run (${told.status})" } }
+    let c = Checker { antt: antt.clone(), dir: dir.clone(), build: told.stdout.trim().clone() }
+    c.ledger = std.sys.Fs.read_text("$dir/proved") ?? ""
     for line in c.ledger.split("\n") { let _ = c.proofs.insert(line.clone()) }
     // A checker that accepts a false statement, or can't run at all, must not produce verdicts.
     if !check(c, "ok : (a b : ℕ) → a ≤ b → b < a → ⊥\nok a b h0 h1 = $BOTH\n")?.is_empty()
         || check(c, "bad : (a b : ℕ) → a ≤ b → ⊥\nbad a b h0 = $BOTH\n")?.is_empty() {
-        std.sys.Stdio.write_out("AnTT self-test failed: no verdicts\n")?
-        return 2
+        fail NoVerdicts { why: "AnTT self-test failed" }
     }
     let tally = Tally {}
-    for i in 1..a.len() { prove_file(mut c, a[i], mut tally)? }
-    std.sys.Stdio.write_out("${tally.proved} of ${tally.total} proved, ${tally.refuted} broken, ${tally.skipped} not supported\n")?
-    if tally.proved == tally.total { 0 } else { 1 }
+    let out = ""
+    for f in files { prove_file(mut c, f, mut tally, mut out)? }
+    out.push("${tally.proved} of ${tally.total} proved, ${tally.refuted} broken, ${tally.skipped} not supported\n")
+    (out, tally.proved == tally.total)
 }
