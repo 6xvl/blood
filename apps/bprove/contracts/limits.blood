@@ -1,0 +1,63 @@
+/// The `where` of a refined type holds for every value of it. `bad_` contracts are false, `no_` ones can't be decided.
+namespace contracts.limits
+
+pub type Percent = u64 where self <= 100
+pub type Small = i8 where self >= -5 && self <= 5
+pub type Below = i64 where self < 0
+pub type Tight = Percent where self >= 90
+pub type Even = u8 where self % 2 == 0
+pub type Word = str where self != ""
+pub struct Share { of: Percent, n: u64 }
+pub enum Part { All, Some(Percent) }
+
+fn double(p: Percent) -> u64 ensures { r => r <= 200 } { p * 2 }
+fn bad_double(p: Percent) -> u64 ensures { r => r < 200 } { p * 2 }
+fn bad_other(p: Percent, n: u64) -> u64 ensures { r => r >= n } { p + n }
+
+fn add(s: Small) -> i8 ensures { r => r >= -10 && r <= 10 } { s + s }
+fn bad_add(s: Small) -> i8 ensures { r => r > -10 } { s + s }
+fn negate(b: Below) -> i64 ensures { r => r < 0 } { b }
+fn bad_negate(b: Below) -> i64 ensures { r => r > 0 } { -b }
+
+fn stacked(t: Tight) -> u64 ensures { r => r <= 10 } { 100 - t }
+fn bad_stacked(t: Tight) -> u64 ensures { r => r < 10 } { 100 - t }
+
+fn field(s: Share) -> u64 ensures { r => r <= 101 } { s.of + 1 }
+fn bad_field(s: Share) -> u64 ensures { r => r > 0 } { s.n + 1 }
+fn bad_field_limit(s: Share) -> u64 ensures { r => r <= 100 } { s.of + 1 }
+fn payload(p: Part) -> u64 ensures { r => r <= 101 } { match p { .All => 0, .Some(x) => x + 1 } }
+fn bad_payload(p: Part) -> u64 ensures { r => r <= 100 } { match p { .All => 0, .Some(x) => x + 1 } }
+
+fn item(v: Vec<Percent>) -> u64 requires v.len() > 0 ensures { r => r <= 101 } { v[0] + 1 }
+fn bad_item(v: Vec<Percent>) -> u64 requires v.len() > 0 ensures { r => r <= 100 } { v[0] + 1 }
+fn four(v: [Percent; 4]) -> u64 ensures { r => r <= 200 } { v[0] + v[3] }
+
+/// Its `ensures` doesn't say it, but its result is a Percent.
+fn some(n: u64) -> Percent ensures { r => n > 100 || r == n } { if n <= 100 { n } else { 0 } }
+fn result_of(n: u64) -> u64 ensures { r => r <= 101 } { some(n) + 1 }
+fn bad_result_of(n: u64) -> u64 ensures { r => r <= 100 } { some(n) + 1 }
+
+/// In a loop it is any value of its type, not any u64.
+fn rounds(n: u64) -> u64 ensures { r => r <= 100 } {
+    let p: Percent = 0
+    for i in 0..n { p = if i <= 100 { i } else { 7 } }
+    p
+}
+fn bad_rounds(n: u64) -> u64 ensures { r => r == 0 } {
+    let p: Percent = 0
+    for i in 0..n { p = if i <= 100 { i } else { 7 } }
+    p
+}
+
+fn made(n: u64) -> u64 requires n <= 100 ensures { r => r == n } { let p = Percent(n); p }
+fn bad_made(n: u64) -> u64 ensures { r => r == n } { let p = Percent(n); p }
+fn none(p: Percent) requires p > 100 ensures { r => p == 0 } { }
+
+/// A rule that isn't a limit is not known: such a function is proved without it or not at all.
+fn even(e: Even) -> u8 ensures { r => r <= e } { e / 2 }
+fn no_even(e: Even) -> u8 ensures { r => r % 2 == 0 } { e }
+fn no_word(w: Word) -> u64 ensures { r => r > 0 } { let t: str = w; t.len() }
+
+/// Written with its full name.
+fn contracts.limits.Small.half(s: Small) -> i8 ensures { r => r <= 2 } { let n: i8 = s; n / 2 }
+fn contracts.limits.bad_half(p: Percent) -> u64 ensures { r => r < 50 } { p / 2 }

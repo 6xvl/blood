@@ -56,7 +56,7 @@ contracts/good.blood
   PROVED shorter
   PROVED slice_is_empty
   PROVED next_light
-  UNSUPPORTED wait
+  PROVED wait
   PROVED longest_side
   PROVED sign
   PROVED weekend
@@ -142,14 +142,125 @@ contracts/good2.blood
   PROVED both_zero
   PROVED first_changed
 contracts/holes.blood
-  UNSUPPORTED idx
+  BROKEN idx
   PROVED len2
-  UNSUPPORTED argvec
-  NOT PROVED eqc
-  NOT PROVED strb
+  NOT PROVED argvec
+  BROKEN eqc
+  BROKEN strb
   BROKEN leak
-  UNSUPPORTED twice
-  UNSUPPORTED und
+  NOT PROVED twice
+  BROKEN und
+contracts/limits.blood
+  PROVED double
+  BROKEN bad_double
+  BROKEN bad_other
+  PROVED add
+  BROKEN bad_add
+  PROVED negate
+  BROKEN bad_negate
+  PROVED stacked
+  BROKEN bad_stacked
+  PROVED field
+  BROKEN bad_field
+  BROKEN bad_field_limit
+  PROVED payload
+  BROKEN bad_payload
+  PROVED item
+  NOT PROVED bad_item
+  PROVED four
+  PROVED some
+  PROVED result_of
+  NOT PROVED bad_result_of
+  PROVED rounds
+  NOT PROVED bad_rounds
+  PROVED made
+  BROKEN bad_made
+  IMPOSSIBLE none
+  PROVED even
+  NOT PROVED no_even
+  NOT PROVED no_word
+  PROVED contracts.limits.Small.half
+  BROKEN contracts.limits.bad_half
+contracts/parts.blood
+  PROVED capped
+  PROVED needs_room
+  BROKEN liar
+contracts/paths.blood
+  NO CHECKS deep
+  PROVED picky
+  NO CHECKS picky_odd
+  NO CHECKS picky_call
+  PROVED vague
+  BROKEN const_in_callee
+  BROKEN closure_in_callee
+  NOT PROVED call_in_callee
+  BROKEN const_nested
+  BROKEN const_nested_one
+  BROKEN const_here
+  BROKEN const_in_assert
+  BROKEN const_in_branch
+  NOT PROVED const_in_loop
+  NOT PROVED callee_in_loop
+  NOT PROVED const_in_requires
+  BROKEN closure_in_requires
+  BROKEN callee_in_requires
+  NOT PROVED after_requires
+  NOT PROVED const_in_ensures
+  NOT PROVED twice_required
+  NOT PROVED loop_in_condition
+  NOT PROVED loop_in_condition_exits
+  PROVED split
+  BROKEN bad_split_one
+  BROKEN bad_split_two
+  PROVED split_lent
+  BROKEN bad_lent_one
+  BROKEN bad_lent_two
+  NO CHECKS early
+  NO CHECKS early_odd
+  UNSUPPORTED early_call
+  NO CHECKS early_twice
+  PROVED early_loop
+  NO CHECKS pick
+  NO CHECKS set
+contracts/reach.blood
+  PROVED below_top
+  PROVED negative
+  PROVED words
+  PROVED table
+  PROVED limit
+  PROVED other_file
+  PROVED other_contract
+  PROVED other_requires
+  PROVED other_types
+  PROVED std_min
+  PROVED std_clamp
+  PROVED std_saturating
+  PROVED std_vec
+  PROVED std_get
+  PROVED generic
+  PROVED generic_struct
+  PROVED generic_twice
+  UNSUPPORTED doubled
+  PROVED through_trait
+  PROVED other_impl
+  PROVED scaled
+  BROKEN wrong_limit
+  BROKEN wrong_negative
+  NOT PROVED wrong_computed
+  BROKEN wrong_from_call
+  BROKEN wrong_table
+  BROKEN wrong_other_file
+  BROKEN wrong_other_requires
+  CONDITIONAL on_a_liar
+  BROKEN wrong_std_min
+  BROKEN wrong_std_clamp_call
+  BROKEN wrong_std_saturating
+  BROKEN wrong_std_get
+  BROKEN wrong_generic
+  BROKEN wrong_generic_struct
+  BROKEN wrong_impl
+  BROKEN wrong_impl_line
+  BROKEN wrong_export_too
 contracts/traps.blood
   BROKEN w1
   BROKEN w2
@@ -177,10 +288,10 @@ contracts/traps2.blood
   NOT PROVED t9
   BROKEN t10
   NOT PROVED t11
-  NOT PROVED t12
+  BROKEN t12
   BROKEN t13
   NOT PROVED t14
-  NOT PROVED t15
+  BROKEN t15
 contracts/traps3.blood
   BROKEN neg_min
   BROKEN abs_min
@@ -214,7 +325,7 @@ contracts/traps3.blood
   BROKEN push_keeps
   BROKEN set_past
   NOT PROVED set_keeps_item
-  NOT PROVED read_past
+  BROKEN read_past
   NOT PROVED count_strict
   NOT PROVED sum_bytes
   NOT PROVED no_zero
@@ -222,7 +333,7 @@ contracts/traps3.blood
   NOT PROVED same_length_same_list
   NOT PROVED one_too_many
   BROKEN stuck_light
-  UNSUPPORTED or_pattern
+  BROKEN or_pattern
   BROKEN guard_edge
   BROKEN forgotten_shape
   BROKEN guard_falls_through
@@ -260,7 +371,7 @@ contracts/traps3.blood
   NOT PROVED clamp_keeps
   BROKEN clamp_backwards
   NOT PROVED clamp_plus
-  NOT PROVED dollars
+  BROKEN dollars
   IMPOSSIBLE never_a
   IMPOSSIBLE never_b
   IMPOSSIBLE never_c
@@ -297,7 +408,7 @@ contracts/traps4.blood
   BROKEN wrap_in_ensures
   NO CHECKS plain_next
   BROKEN wrap_in_requires
-  CONDITIONAL wrap_calls_checked
+  BROKEN wrap_calls_checked
   NOT PROVED after_wrapped_call
   PROVED wrap_free
   BROKEN move_counted_before

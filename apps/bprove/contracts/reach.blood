@@ -1,0 +1,84 @@
+/// Constants, other files, `std`, generics, traits and `@export`: true contracts first, false ones from `wrong_limit` on.
+namespace reach
+
+const TOP: u8 = 200
+const NEGATIVE: i32 = -5
+const COMPUTED: u64 = { let s: u64 = 0
+ for i in 0..4u64 { s += i }
+ s }
+const FROM_CALL: u64 = parts.half(9)
+const WORDS: str = "four"
+
+fn below_top(a: u8) -> u8 requires a < TOP ensures { r => r <= TOP } { a + 1 }
+fn negative(a: i32) -> i32 requires a >= 0 && a < 100 ensures { r => r >= a } { a - NEGATIVE - 5 }
+fn words() -> u64 ensures { r => r == 4 } { WORDS.len() }
+fn table(i: u64) -> u8 requires i < 4 { parts.TABLE[i] }
+fn limit(a: u64) -> u64 ensures { r => r <= parts.LIMIT } { if a > parts.LIMIT { parts.LIMIT } else { a } }
+
+fn other_file(a: u64) -> u64 ensures { r => r <= a } { parts.half(a) }
+fn other_contract(a: u64) -> u64 ensures { r => r <= 100 } { parts.capped(a) }
+fn other_requires(a: u64) -> u64 requires a < 50 ensures { r => r == a + 1 } { parts.needs_room(a) }
+fn other_types(s: parts.Size, p: parts.Point) -> u64 ensures { r => r <= 4294967295 } {
+ match s { .Small => p.x.to_u64(), .Large { by } if by < 10 => by, .Large { by: _ } => 0 } }
+
+fn std_min(a: u64, b: u64) -> u64 ensures { r => r <= a && r <= b } { std.num.min(a, b) }
+fn std_clamp(a: i32) -> i32 ensures { r => r >= -10 && r <= 10 } { std.num.clamp(a, -10, 10) }
+fn std_saturating(a: u8, b: u8) -> u8 ensures { r => r >= a } { a.saturating_add(b) }
+fn std_vec(n: u64) -> u64 requires n < 1000 ensures { r => r == n } { let v = std.Vec.filled<u8>(n, 0)
+ v.len() }
+fn std_get(v: Vec<u64>, i: u64) -> u64 ensures { r => i < v.len() || r == 9 } { v.get(i) ?? 9 }
+
+fn first<T: std.Copy>(a: T, b: T, left: bool) -> T { if left { a } else { b } }
+struct Pair<T> { one: T, two: T }
+fn swapped<T: std.Copy>(p: Pair<T>) -> Pair<T> { Pair<T> { one: p.two, two: p.one } }
+fn generic(a: u32, b: u32) -> u32 ensures { r => r == a || r == b } { first(a, b, a < b) }
+fn generic_struct(a: u8, b: u8) -> u8 ensures { r => r == b } { swapped(Pair<u8> { one: a, two: b }).one }
+fn generic_twice(a: u8, n: i64) -> i64 ensures { r => r == n } { if first(a, 3, true) == a { first(n, 0, true) } else { 0 } }
+
+trait Area { fn area(s: Self) -> u64 }
+struct Square { side: u16 }
+struct Line { long: u64 }
+impl Area for Square { fn area(s: Square) -> u64 { s.side.to_u64() * s.side.to_u64() } }
+impl Area for Line { fn area(_s: Line) -> u64 { 0 } }
+fn doubled<T: Area>(t: T) -> u64 requires Area.area(t) < 5000000000 { Area.area(t) * 2 }
+fn through_trait(s: Square) -> u64 ensures { r => r <= 8589672450 } { doubled(s) }
+fn other_impl(l: Line) -> u64 ensures { r => r == 0 } { doubled(l) }
+
+@export("bprove_test_scaled")
+pub fn scaled(a: u32) -> u64 ensures { r => r <= 12884901885 } { a.to_u64() * 3 }
+
+// a = 200: the constant, not a number near it
+fn wrong_limit(a: u8) -> u8 requires a <= TOP + 55 ensures { r => r <= TOP } { a }
+// a = 0
+fn wrong_negative(a: i32) -> i32 requires a >= 0 && a < 100 ensures { r => r < a } { a - NEGATIVE }
+// always: the loop adds up to 6
+fn wrong_computed() -> u64 ensures { r => r == 7 } { COMPUTED }
+// always: 9 / 2 is 4
+fn wrong_from_call() -> u64 ensures { r => r == 5 } { FROM_CALL }
+// i = 4
+fn wrong_table(i: u64) -> u8 requires i <= 4 { parts.TABLE[i] }
+// a = 1
+fn wrong_other_file(a: u64) -> u64 ensures { r => r + r == a } { parts.half(a) }
+// a = 100
+fn wrong_other_requires(a: u64) -> u64 requires a <= 100 { parts.needs_room(a) }
+// It rests on `parts.liar`, which is false.
+fn on_a_liar(a: u64) -> u64 ensures { r => r > 0 } { parts.liar(a) }
+// a = 1, b = 0
+fn wrong_std_min(a: u64, b: u64) -> u64 ensures { r => r == a } { std.num.min(a, b) }
+// a = 2: `clamp` needs its limits in order
+fn wrong_std_clamp_call(a: i32, lo: i32) -> i32 ensures { r => r <= 10 } { std.num.clamp(a, lo, 10) }
+// a = 255, b = 1
+fn wrong_std_saturating(a: u8, b: u8) -> u8 requires b > 0 ensures { r => r > a } { a.saturating_add(b) }
+// v = [], i = 0
+fn wrong_std_get(v: Vec<u64>, i: u64) -> u64 ensures { r => i < v.len() } { v.get(i) ?? 9 }
+// a = 1, b = 0
+fn wrong_generic(a: u32, b: u32) -> u32 ensures { r => r == a } { first(a, b, a < b) }
+// a = 0, b = 1
+fn wrong_generic_struct(a: u8, b: u8) -> u8 ensures { r => r == a } { swapped(Pair<u8> { one: a, two: b }).one }
+// The other impl: s.side = 1
+fn wrong_impl(s: Square) -> u64 ensures { r => r == 0 } { doubled(s) }
+// l.long = 1
+fn wrong_impl_line(l: Line) -> u64 ensures { r => r == l.long } { doubled(l) }
+// a = 1431655766
+@export("bprove_test_narrow_too")
+pub fn wrong_export_too(a: u32) -> u32 ensures { r => r >= a } { a * 3 }

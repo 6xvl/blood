@@ -1,0 +1,565 @@
+/// The program as Blood's own checker resolved it: every function a graph of blocks, every name a definition, every generic
+/// call with its types and impls filled in. Nothing here decides what is true; a graph that can't be had is Unsupported.
+namespace bprove
+
+/// `ready` holds the definitions whose graphs are at hand, `kinds` every struct and enum type met so far.
+struct World {
+    cs: blood.query.QuerySession
+    sites: blood.drive.ImportSites
+    request: blood.query.QueryRequest
+    ready: Vec<blood_core.DefId>
+    ids: Map<str, blood_core.DefId>
+    names: Map<blood_core.DefId, blood_core.DefName>
+    kinds: Map<str, Vec<Variant>> = Map.new()
+    bodies: Map<str, Body> = Map.new()
+    keys: Map<str, blood.link.CanonInstKey> = Map.new()
+    /// Blocks followed for the function being looked at, and whether a path of it went missing.
+    blocks: u64 = 0
+    lost: bool = false
+}
+
+/// A loop: its first block, every block of a round, and the blocks a round opens with, up to the last test or `assert` that
+/// comes before the first change of a variable from outside. `writes` are the places a round may change, `inner` the locals
+/// and temps that only a round uses, `up` the counters that never go below what they start with. `ends` says that it is
+/// a plain count up to a limit that a round doesn't change.
+struct Loop { head: u64, blocks: Set<u64>, open: Set<u64>, writes: Vec<blood.cfg.PlaceId>, inner: Vec<str>, up: Vec<u64>, ends: bool }
+
+/// One checked graph without open type parameters. `env` has the signatures its slots name, `key` is what the linker calls it.
+/// `looks` says which place a temp was read from, `changed` which locals are ever written. `pre` are the blocks of its
+/// `requires`, `post` says where its `ensures` start: the block, the operation after the result is stored, and its local.
+struct Body {
+    name: str
+    key: blood.link.CanonInstKey
+    id: str
+    g: blood.cfg.Cfg
+    env: blood.Sigs
+    ctx: Option<blood.diag.StoreSpanContext>
+    pre: Set<u64>
+    post: Option<(u64, u64, u64)>
+    loops: Map<u64, Loop>
+    changed: Set<u64>
+    looks: Map<u64, blood.cfg.PlaceId>
+}
+
+struct NoLoad { why: str }
+
+/// The last item of `v`, taken out.
+fn taken<T>(mut v: Vec<T>) -> Option<T> { try { .Some(v.pop()?) } catch { std.NotFound { .. } => .None } }
+
+fn ix<I: blood.Ordinal>(id: I) -> u64 { blood.Ordinal.index(id) }
+
+/// The builds of Blood this program is tested with, by what `blood --json --version` calls `compiler`, the hash of the
+/// program itself: release 0.0.23 for Linux and for Windows. A new version of Blood needs a new look at `ops.blood`.
+pub const BUILDS: [str; 2] = [
+    "304e45c17970d7fe438f25f2668b03057447f45fb0fcbbce49c83eeae045dd54",
+    "5451f8f8c3091c223bfcade58919585873b88427be85f3407264cf80f7e94673",
+]
+
+/// Refuses to go on with any other Blood: it must be one of `BUILDS`, of the version whose checker is built into this program,
+/// and write what it learns in the same format.
+fn pinned(blood_exe: str) needs { std.sys.Process } fails { NoLoad, std.sys.IoError } {
+    let ask = std.sys.command(blood_exe)
+    ask.args = ["--json", "--version"]
+    let told = std.sys.Process.run_status(ask)?
+    if !(told.status is .Code { code: 0 }) || !known_build(told.stdout) { fail NoLoad { why: "bprove needs the released Blood ${blood.BLOOD_VERSION} it was built and tested with, and `blood` is another one: ${told.stdout.trim()}" } }
+}
+
+pub fn known_build(said: str) -> bool {
+    let flat = said.replace(" ", "")
+    let mine = flat.contains("\"version\":\"${blood.BLOOD_VERSION}\"") && flat.contains("\"store_vintage\":\"${blood.Hash.hex(blood.drive_core.store_vintage())}\"")
+    for b in BUILDS { if mine && flat.contains("\"compiler\":\"$b\"") { return true } }
+    false
+}
+
+/// The folder of the package that `file` is in, and the installed library it is checked with: "" when it holds its own.
+fn package_of(file: str, blood_exe: str, db: str) -> (str, str) needs { std.os.Libc, std.sys.Fs } fails { NoLoad } {
+    let disk = blood.drive_core.system_disk()
+    let dir = std.path.parent_in(std.path.host_flavor(), file) ?? "."
+    try {
+        let .Some(root) = blood.drive_core.pkg_root_above(mut disk, dir) else { fail NoLoad { why: "$file is not inside a Blood package" } }
+        let own = std.sys.Fs.read_text("$root/std/package.blood") ?? ""
+        if !own.is_empty() { return (root, "") }
+        let .Some(store) = blood.drive.resolve_std_store_for(mut disk, db, blood_exe)? else { fail NoLoad { why: "no standard library next to $blood_exe" } }
+        (root, store)
+    } catch {
+        NoLoad { why } => fail NoLoad { why }
+        blood.drive_core.IoFailed { path, code } => fail NoLoad { why: "$path: error $code" }
+    }
+}
+
+/// The checked program of the package at `root`. Blood's checker, built into this program, goes over all of it here, as
+/// `blood check` does; what it finds goes to a store of our own at `db`.
+fn load(root: str, store: str, db: str) -> World needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { NoLoad } {
+    try {
+        let disk = blood.drive_core.system_disk()
+        // The mounted library names the compiler that sealed it; a checkout that holds std needs none.
+        let image = blood.Hash { a: 1, b: 2, c: 3, d: 4 }
+        let lib = blood.drive.QueryStd {}
+        if !store.is_empty() {
+            let .Some(m) = blood.drive.k2_std_manifest(mut disk, store)? else { fail NoLoad { why: "no std store in $store" } }
+            image = m.image
+            lib = blood.drive.query_std(mut disk, store, image)?
+        }
+        let id = blood.emit.BinaryIdentity.from_hash(image, "")?
+        let cmd = blood.drive.Command.Check { names: [] }
+        let inv = blood.drive.CliInvocation { db: db.clone(), branch: "main", format: .Tty, cmd, verb: "check" }
+        let ready = match blood.drive.qv2_prepare(inv, root, mut lib, id) {
+            .Ok(r) => r
+            .Err(e) => fail NoLoad { why: e.text.clone() }
+        }
+        let ids: Map<str, blood_core.DefId> = Map.new()
+        let names: Map<blood_core.DefId, blood_core.DefName> = Map.new()
+        let own: Vec<blood_core.DefId> = []
+        for e in ready.pin.entries()? {
+            ids.insert(blood.declared_join(e.name.ns, e.name.label), e.id)
+            names.insert(e.id, e.name.clone())
+            if !(!store.is_empty() && e.id.hi == blood.query.LIBRARY_WRITER) { own.push(e.id) }
+        }
+        let blood.drive.Qv2Prepared { pin, request, sites, .. } = move ready
+        // The whole package is checked here, as `blood check` does, and kept in this private store.
+        if pin.accept(request)? is .None { fail NoLoad { why: "Blood refuses this package" } }
+        request.scope = .Roots([blood.query.member_product(i, .Check) for i in own])
+        let cs = blood.query.QuerySession.inspect(blood.query.QuerySession.open("$db/k2")?, request)?
+        if !cs.is_clean() { fail NoLoad { why: "Blood refuses this package" } }
+        World { cs: move cs, sites: move sites, request: move request, ready: move own, ids: move ids, names: move names }
+    } catch {
+        NoLoad { why } => fail NoLoad { why }
+        blood.drive_core.IoFailed { path, code } => fail NoLoad { why: "$path: error $code" }
+        blood.drive_core.Corrupt { what, .. } => fail NoLoad { why: what.clone() }
+        blood.drive_core.BackingRefused { dir, .. } => fail NoLoad { why: "$dir was refused" }
+        _ => fail NoLoad { why: "the compiler refused" }
+    }
+}
+
+/// Have the checker's graphs of `ids` ready, also those of the mounted library.
+priv fn want(mut w: World, ids: Vec<blood_core.DefId>) -> bool needs { std.sys.Fs, std.sys.Process } {
+    try { w.cs.inspect_more([blood.query.member_product(i, .Check) for i in ids], w.request)? } catch { _ => false }
+}
+
+/// A definition without type parameters.
+pub fn plain(id: blood_core.DefId) -> blood.link.CanonInstKey { blood.link.key_blank(.Definition { hi: id.hi, lo: id.lo }, .None) }
+
+/// The graph `key` names, with its type parameters and trait evidence filled in the way the linker does it.
+fn read_body(mut w: World, key: blood.link.CanonInstKey) -> Body needs { std.sys.Fs, std.sys.Process } fails { Unsupported } {
+    let .Definition { hi, lo } = key.def else { fail no(0, "a call of a closure is not modelled") }
+    let id = blood_core.DefId { hi, lo }
+    let .Some(name) = w.names.get_cloned(id) else { fail no(0, "a call of something without a name") }
+    let full = blood.declared_join(name.ns, name.label)
+    if !w.ready.contains(id) { if !want(mut w, [id]) { fail no(0, "$full is not available") }; w.ready.push(id) }
+    let raw = try { w.cs.output(blood.query.member_product(id, .Check), .TypedCore)? } catch { _ => .None }
+    let .Some(bytes) = raw else { fail no(0, "$full has no checked graph") }
+    let core = try { blood.query.decode_answer<blood.query.CheckCore>(bytes)? } catch { _ => fail no(0, "$full does not decode") }
+    let .Checked { cfg, ops, slot_lineages, slot_hashes, impl_written_ops, .. } = core.types else { fail no(0, "$full has no body") }
+    let g = cfg.clone()
+    if key.op is .Some(op) {
+        let at = op
+        if impl_written_ops is .Some(order) { at = blood.impl_dense_op(order, op) ?? fail no(0, "$full inherits this operation, which is not modelled") }
+        g = ops.get_cloned(at.to_u64()) ?? fail no(0, "$full has no such operation")
+    }
+    // An intrinsic has a graph without blocks.
+    if g.incoming_edge_counts().is_empty() { fail no(0, "$full has no body") }
+    let env = env_of(mut w, id, key, slot_lineages, slot_hashes)?
+    if !key.args.is_empty() || !key.bounds.is_empty() {
+        let made = try { blood.link.instance_concrete(key, move g, move env)? } catch { _ => fail no(0, "$full does not take these types") }
+        g = made.cfg.clone()
+        env = made.env.clone()
+    }
+    study(full, key, move g, move env, w.sites.context(name))?
+}
+
+/// The signatures a graph's slots name, and those `key` names.
+priv fn env_of(mut w: World, id: blood_core.DefId, key: blood.link.CanonInstKey, slots: Vec<Option<blood.ingest.Lineage>>, hashes: Vec<blood.Hash>) -> blood.Sigs needs { std.sys.Fs, std.sys.Process } fails { Unsupported } {
+    let own = blood.query.as_lineage(id)
+    let all = slots.clone()
+    for d in key.defs { if d is .Definition { hi, lo } { all.push(.Some(blood.query.as_lineage(blood_core.DefId { hi, lo }))) } }
+    let b = blood.query.RowsEnvBuilder.new(own, all.view_of())
+    let mine = blood.zero_hash()
+    while b.next_needed() is .Some(next) {
+        let .Some(row) = contract_of(mut w, next) else { fail no(0, "a signature is missing") }
+        if next == id { mine = row.def_hash }
+        b.supply_row(next, row.def_hash, row.sig.clone(), row.edges.view_of())
+    }
+    b.finish(own, mine, slots.view_of(), hashes.view_of())
+}
+
+priv fn contract_of(mut w: World, id: blood_core.DefId) -> Option<blood.query.FrontSigRow> needs { std.sys.Fs, std.sys.Process } {
+    let got = try { w.cs.contract_row(id)? } catch { _ => .None }
+    if got.is_some() { return got }
+    if !(try { w.cs.inspect_more([blood.query.member_product(id, .Contract)], w.request)? } catch { _ => false }) { return .None }
+    try { w.cs.contract_row(id)? } catch { _ => .None }
+}
+
+priv fn trees(b: Body, ids: Vec<blood.TyId>) -> Vec<blood.TyTree> { [blood.TyTree { types: b.g.types.clone(), root: t } for t in ids] }
+
+/// Which graph this call runs. The linker's own rule decides it, from the evidence the checker left.
+pub fn target(b: Body, callee: blood.Callee, type_args: Vec<blood.TyId>, evidence: Vec<blood.EvidenceId>, at: u32) -> blood.link.CanonInstKey fails { Unsupported } {
+    if callee is .SelfRef { return b.key.clone() }
+    let u = blood.Unit { hash: blood.zero_hash(), strings: [], types: [], refs: [], body: [], type_args: [] }
+    for e in b.g.evidence {
+        let .Impl { slot, args, inner } = e else { fail no(at, "a call with open evidence") }
+        u.refs.push(.Impl { slot: slot.clone(), type_args: trees(b, args), inner: [ix(i).to_u32() for i in inner] })
+    }
+    u.refs.push(match callee {
+        .Slot { slot } => .Slot { slot: blood.SlotPath { slots: [slot] }, type_args: trees(b, type_args), evidence: [ix(e).to_u32() for e in evidence] }
+        .Op { slot, op } => {
+            let row = blood.row_at(b.env, blood.SlotPath { slots: [slot] }) ?? fail no(at, "a callee without a signature")
+            if !(b.env.sig_view(row.to_u64()).node is .Trait) || evidence.len() != 1 { fail no(at, "a call of a service is not modelled") }
+            let m = blood.cfg.select_method(b.env, b.g.evidence, evidence[0], slot, op) ?? fail no(at, "a trait operation without a body")
+            .ImplOp { imp: ix(m.receiver).to_u32(), op: m.flat }
+        }
+        _ => fail no(at, "a call of a closure or of a group member is not modelled")
+    })
+    let r = try { blood.link.close_unit_ref(u, (u.refs.len() - 1).to_u32(), .None, b.env)? } catch { _ => fail no(at, "a callee the linker refuses") }
+    let .Code { key, .. } = r else { fail no(at, "a callee without code") }
+    key.clone()
+}
+
+
+/// Names the graph of `key`: two calls have the same name only when they run the same code on the same types.
+pub fn key_name(key: blood.link.CanonInstKey) -> str {
+    let h = try { blood.link.inst_hash(key)? } catch { _ => return "?" }
+    "${h.a}-${h.b}-${h.c}-${h.d}"
+}
+
+/// The graph `key` names, read once.
+fn body_of(mut w: World, key: blood.link.CanonInstKey) -> Body needs { std.sys.Fs, std.sys.Process } fails { Unsupported } {
+    let id = key_name(key)
+    if id == "?" { fail no(0, "a callee without a name of its own") }
+    if w.bodies.get_cloned(id) is .Some(b) { return b }
+    let b = read_body(mut w, key)?
+    w.bodies.insert(id.clone(), b.clone())
+    w.keys.insert(move id, key.clone())
+    b
+}
+
+fn line_of(b: Body, span: Option<u32>) -> u32 {
+    if span is .Some(id) && b.ctx is .Some(c) && blood.diag.resolve_store_site(c, .Expr { id }) is .Some(r) { return r.loc.line.to_u32() }
+    0
+}
+
+/// The model's name for a type of `types`. `base` is the signature row whose slots the type is written in, None for the graph's
+/// own, and `args` stands for its type parameters. A type nothing is known about is "opaque:..", and so is a value of it.
+fn tag_in(mut w: World, env: blood.Sigs, types: blood.Types, ty: blood.TyId, base: Option<u32>, args: Vec<str>) -> str {
+    if ix(ty) >= types.nodes.len() { return "opaque:type" }
+    match types.nodes[ix(ty)].clone() {
+        .Unit => "()"
+        .Bool => "bool"
+        .Int { signed, bits } => "${if signed { "i" } else { "u" }}$bits"
+        .Float { bits } => if bits == 64 { "f64" } else if bits == 32 { "f32" } else { "opaque:f16" }
+        .Str => "str"
+        .View { elem } => self(mut w, env, types, elem, base, args)
+        .Slice { elem } | .Buf { elem } => "list:${self(mut w, env, types, elem, base, args)}"
+        .Array { len, elem } => "list:$len#${self(mut w, env, types, elem, base, args)}"
+        // Only the items can change through a lent slice, and those aren't followed.
+        .Mut { elem } => if ix(elem) < types.nodes.len() && types.nodes[ix(elem)] is .Slice { self(mut w, env, types, elem, base, args) } else { "opaque:mut" }
+        .Tuple { items } => {
+            let out = "struct:"
+            let has: Vec<(str, str)> = []
+            for i in items { has.push(("${has.len()}", self(mut w, env, types, i, base, args))) }
+            for h in has { out.push("(${h.1})") }
+            if !w.kinds.contains(out) { w.kinds.insert(out.clone(), [Variant { name: "", fields: move has }]) }
+            out
+        }
+        .Param { index } => args.get(index.to_u64()) ?? "opaque:T$index"
+        .Named { slot, args: given } => {
+            let found = if base is .Some(r) { blood.sig_walk(env, r, slot, 0) } else { blood.row_at(env, slot) }
+            let .Some(row) = found else { return "opaque:type" }
+            let inside: Vec<str> = []
+            for a in given { inside.push(self(mut w, env, types, a, base, args)) }
+            nominal(mut w, env, row, inside)
+        }
+        _ => "opaque:type"
+    }
+}
+
+/// The struct, enum or refined type of signature row `row`, noting what it holds.
+fn nominal(mut w: World, env: blood.Sigs, row: u32, args: Vec<str>) -> str {
+    let r = row.to_u64()
+    if r >= env.sig_count() || r >= env.lineages.len() { return "opaque:type" }
+    let .Definition { hi, lo } = env.lineages[r] else { return "opaque:type" }
+    let .Some(n) = w.names.get_cloned(blood_core.DefId { hi, lo }) else { return "opaque:type" }
+    let name = blood.declared_join(n.ns, n.label)
+    for a in args { name.push("<$a>") }
+    let sig = env.sig_view(r).to_owned()
+    match sig.node.clone() {
+        .Struct { fields, interior_mut, .. } => {
+            // Such a value can change while it is only looked at.
+            if interior_mut { return "opaque:$name" }
+            let tag = "struct:$name"
+            if w.kinds.contains(tag) { return tag }
+            w.kinds.insert(tag.clone(), [])
+            let has: Vec<(str, str)> = []
+            for f in fields { has.push((f.name.clone(), tag_in(mut w, env, sig.types, f.ty, .Some(row), args))) }
+            w.kinds.insert(tag.clone(), [Variant { name: "", fields: move has }])
+            tag
+        }
+        .Enum { variants, .. } => {
+            let tag = "enum:$name"
+            if w.kinds.contains(tag) { return tag }
+            w.kinds.insert(tag.clone(), [])
+            let vs: Vec<Variant> = []
+            for v in variants {
+                let has: Vec<(str, str)> = []
+                for f in v.fields { has.push((f.name.clone(), tag_in(mut w, env, sig.types, f.ty, .Some(row), args))) }
+                vs.push(Variant { name: v.name.clone(), fields: move has })
+            }
+            w.kinds.insert(tag.clone(), move vs)
+            tag
+        }
+        // Held as what it is made of. Blood lets a value in only where its `where` was checked or proved, never by lending it as
+        // its base or from C, so `fresh` takes the limits as given. A rule that isn't a limit is only noted.
+        .Refined { base, law, .. } => {
+            let out = ""
+            for c in law.clauses { out.push(if c is .InSpan { lo, hi } && args.is_empty() { "where:$lo:$hi:" } else { "where:?:" }) }
+            if law.clauses.is_empty() { out.push("where:?:") }
+            out.push(tag_in(mut w, env, sig.types, base, .Some(row), args))
+            out
+        }
+        _ => "opaque:$name"
+    }
+}
+
+fn tag_of_ty(mut w: World, b: Body, ty: blood.TyId) -> str { tag_in(mut w, b.env, b.g.types, ty, .None, []) }
+
+/// The blocks from which one that `last` picks can be reached.
+priv fn reaching(preds: Vec<Vec<u64>>, last: Vec<u64>, wall: Option<u64>) -> Set<u64> {
+    let out = Set.new<u64>()
+    let todo = last.clone()
+    if wall is .Some(h) { let _ = out.insert(h) }
+    while taken(mut todo) is .Some(at) {
+        if !out.insert(at) { continue }
+        for p in preds[at] { todo.push(p) }
+    }
+    out
+}
+
+priv fn root_of(p: blood.cfg.Place) -> str {
+    match p.root { .Local { local } => "l${ix(local)}", .Temp { temp } => "t${ix(temp)}", .Arena { .. } => "arena" }
+}
+
+priv fn site_of(a: blood.cfg.Arg) -> Option<blood.cfg.UseId> { match a { .Site { site } => .Some(site), .Temp { .. } => .None } }
+
+/// The places operation `o` may change, as far as the model tells them apart: storing an item of a list isn't one.
+priv fn writes_of(g: blood.cfg.Cfg, o: blood.cfg.Op) -> Vec<blood.cfg.PlaceId> {
+    let out: Vec<blood.cfg.PlaceId> = []
+    match o {
+        .Fill { dst, .. } => out.push(dst)
+        .Call { args, conventions, .. } => for i in 0..args.len() {
+            if i < conventions.len() && conventions[i] is .Mut && site_of(args[i]) is .Some(s) { out.push(g.use_site(s).place) }
+        }
+        .Intrinsic { row, args, .. } => for a in args {
+            if site_of(a) is .Some(s) && g.use_site(s).how is .Mut && !(rule_of(row) is .Some(r) && keeps_length(r)) { out.push(g.use_site(s).place) }
+        }
+        _ => ()
+    }
+    [p for p in out if !g.place(p).indexes()]
+}
+
+/// Everything about a graph that doesn't depend on values.
+priv fn study(name: str, key: blood.link.CanonInstKey, move g: blood.cfg.Cfg, move env: blood.Sigs, ctx: Option<blood.diag.StoreSpanContext>) -> Body fails { Unsupported } {
+    let n = g.incoming_edge_counts().len()
+    let next: Vec<Vec<u64>> = []
+    let preds: Vec<Vec<u64>> = [[] for _ in 0..n]
+    for i in 0..n {
+        let to = [ix(t) for t in blood.cfg.term_targets(g.block(blood.Ordinal.of(i)).term)]
+        for t in to { preds[t].push(i) }
+        next.push(move to)
+    }
+    // What can be reached at all, and the edges that go back to a block on the way there.
+    let state: Vec<u8> = Vec.filled(n, 0)
+    let back: Vec<(u64, u64)> = []
+    let path: Vec<(u64, u64)> = [(ix(g.entry), 0)]
+    state[ix(g.entry)] = 1
+    while taken(mut path) is .Some((at, k)) {
+        if k == next[at].len() { state[at] = 2; continue }
+        path.push((at, k + 1))
+        let t = next[at][k]
+        if state[t] == 1 { back.push((at, t)) }
+        if state[t] == 0 { state[t] = 1; path.push((t, 0)) }
+    }
+    let broken: Vec<u64> = []
+    let promises = false
+    let returns: Vec<blood.cfg.TempId> = []
+    for i in 0..n {
+        if state[i] == 0 { continue }
+        match g.block(blood.Ordinal.of(i)).term {
+            .Trap { kind: .RequiresViolation } => broken.push(i)
+            .Trap { kind: .EnsuresViolation } => promises = true
+            .Return { value } => returns.push(value)
+            _ => ()
+        }
+    }
+    let pre = if broken.is_empty() { Set.new<u64>() } else { reaching(preds, broken, .None) }
+    let changed = Set.new<u64>()
+    let whole: Map<str, u64> = Map.new()
+    let reads: Map<u64, str> = Map.new()
+    let looks: Map<u64, blood.cfg.PlaceId> = Map.new()
+    let fills: Vec<(u64, u64, str)> = []
+    for i in 0..n {
+        if state[i] == 0 { continue }
+        let ops = g.block(blood.Ordinal.of(i)).ops.clone()
+        for k in 0..ops.len() {
+            let o = g.op(ops[k])
+            for p in writes_of(g, o) {
+                let r = root_of(g.place(p))
+                if r.starts_with("l") && g.place(p).root is .Local { local } { let _ = changed.insert(ix(local)) }
+                whole.insert(r.clone(), (whole.get_cloned(r) ?? 0) + 1)
+            }
+            if o is .Fill { dst, .. } && g.place(dst).steps.is_empty() { fills.push((i, k + 1, root_of(g.place(dst)))) }
+            if o is .Read { dst, site } { looks.insert(ix(dst), g.use_site(site).place) }
+            if o is .Read { dst, site } && g.place(g.use_site(site).place).steps.is_empty() { reads.insert(ix(dst), root_of(g.place(g.use_site(site).place))) }
+        }
+    }
+    let post: Option<(u64, u64, u64)> = .None
+    if promises && !returns.is_empty() {
+        // Every `return` stores the result in one local, which the `ensures` read and the only Return gives back.
+        let held = if returns.len() == 1 { reads.get_cloned(ix(returns[0])) ?? "" } else { "" }
+        let at = [(f.0, f.1) for f in fills if f.2 == held]
+        if !held.starts_with("l") || at.len() != 1 { fail no(0, "$name states its `ensures` in a way that is not modelled") }
+        for l in 0..g.header.param_count.to_u64() { if held == "l$l" { fail no(0, "$name states its `ensures` in a way that is not modelled") } }
+        let local: u64 = 0
+        while held != "l$local" { local += 1 }
+        post = .Some((at[0].0, at[0].1, local))
+    }
+    let heads: Vec<u64> = []
+    for e in back { if !heads.contains(e.1) { heads.push(e.1) } }
+    let loops: Map<u64, Loop> = Map.new()
+    for h in heads {
+        let blocks = reaching(preds, [e.0 for e in back if e.1 == h], .Some(h))
+        if blocks.contains(ix(g.entry)) && h != ix(g.entry) { fail no(0, "a loop with two ways in is not modelled") }
+        loops.insert(h, loop_at(g, h, heads, move blocks, next, preds, whole))
+    }
+    for h in heads {
+        // Its blocks may only be entered through its head.
+        let l = loops.get_cloned(h) ?? continue
+        for i in 0..n { for t in next[i] { if state[i] != 0 && t != h && l.blocks.contains(t) && !l.blocks.contains(i) { fail no(0, "a loop with two ways in is not modelled") } } }
+    }
+    Body { name: name.clone(), id: key_name(key), key: key.clone(), g: move g, env: move env, ctx: ctx.clone(), pre: move pre, post, loops: move loops, changed: move changed, looks: move looks }
+}
+
+/// `whole` counts the writes to each local and temp in the graph.
+priv fn loop_at(g: blood.cfg.Cfg, head: u64, heads: Vec<u64>, move blocks: Set<u64>, next: Vec<Vec<u64>>, preds: Vec<Vec<u64>>, whole: Map<str, u64>) -> Loop {
+    let writes: Vec<blood.cfg.PlaceId> = []
+    let here: Map<str, u64> = Map.new()
+    let order: Vec<u64> = [i for i in 0..next.len() if blocks.contains(i)]
+    for i in order {
+        for id in g.block(blood.Ordinal.of(i)).ops {
+            for p in writes_of(g, g.op(id)) {
+                if !writes.contains(p) { writes.push(p) }
+                let r = root_of(g.place(p))
+                here.insert(r.clone(), (here.get_cloned(r) ?? 0) + 1)
+            }
+        }
+    }
+    let inner: Vec<str> = []
+    for r in here.keys_view() {
+        let param = false
+        for l in 0..g.header.param_count.to_u64() { if r == "l$l" { param = true } }
+        if !param && here.get_cloned(r) == whole.get_cloned(r) { inner.push(r.clone()) }
+    }
+    // Block `i` belongs to the opening when it changes nothing from outside and leads out of the loop, or only to such blocks.
+    let open = Set.new<u64>()
+    let _ = open.insert(head)
+    let grew = true
+    while grew {
+        grew = false
+        for i in order {
+            // A loop in here is followed as one, after the opening.
+            if open.contains(i) || heads.contains(i) { continue }
+            let calm = true
+            for id in g.block(blood.Ordinal.of(i)).ops { for p in writes_of(g, g.op(id)) { if !inner.contains(root_of(g.place(p))) { calm = false } } }
+            let leaves = false
+            let all = !next[i].is_empty()
+            for t in next[i] {
+                if !blocks.contains(t) { leaves = true }
+                if t == head || (blocks.contains(t) && !open.contains(t)) { all = false }
+            }
+            if calm && (leaves || all) && !next[i].contains(head) { let _ = open.insert(i); grew = true }
+        }
+    }
+    // Only what a round reaches through opening blocks is its opening.
+    let first = Set.new<u64>()
+    let todo: Vec<u64> = [head]
+    while taken(mut todo) is .Some(i) {
+        if !first.insert(i) { continue }
+        for t in next[i] { if t != head && open.contains(t) { todo.push(t) } }
+    }
+    let up: Vec<u64> = []
+    let ends = false
+    for r in here.keys_view() {
+        if inner.contains(r) || !r.starts_with("l") { continue }
+        let local: u64 = 0
+        while r != "l$local" { local += 1 }
+        let (rises, steady) = counter(g, local, blocks, order, head, next, preds, here, inner)
+        if rises { up.push(local) }
+        if steady { ends = true }
+    }
+    Loop { head, blocks: move blocks, open: move first, writes: move writes, inner: move inner, up: move up, ends }
+}
+
+/// The local that is read whole into temp `t` inside the loop, and the block that does it.
+priv fn read_in(g: blood.cfg.Cfg, t: blood.cfg.TempId, order: Vec<u64>) -> Option<(str, u64)> {
+    for i in order { for id in g.block(blood.Ordinal.of(i)).ops { if g.op(id) is .Read { dst, site } && dst == t && g.place(g.use_site(site).place).steps.is_empty() { return .Some((root_of(g.place(g.use_site(site).place)), i)) } } }
+    .None
+}
+
+/// Whether every write to `local` in the loop adds to a value it has had there, and whether it also is what ends the loop:
+/// `local < limit` at the head with a limit no round changes, and exactly one step up in every round.
+priv fn counter(g: blood.cfg.Cfg, local: u64, blocks: Set<u64>, order: Vec<u64>, head: u64, next: Vec<Vec<u64>>, preds: Vec<Vec<u64>>, here: Map<str, u64>, inner: Vec<str>) -> (bool, bool) {
+    let me = "l$local"
+    let steps: u64 = 0
+    let where_: u64 = 0
+    let from_: u64 = 0
+    for i in order {
+        for id in g.block(blood.Ordinal.of(i)).ops {
+            let o = g.op(id)
+            let mine = false
+            for p in writes_of(g, o) { if root_of(g.place(p)) == me { mine = true } }
+            if !mine { continue }
+            let .Fill { dst, src } = o else { return (false, false) }
+            if !g.place(dst).steps.is_empty() { return (false, false) }
+            let made = src
+            let at = i
+            // `for` keeps the next number in a local of its own, written once a round.
+            if read_in(g, src, order) is .Some((other, _)) {
+                if other == me || !inner.contains(other) || here.get_cloned(other) != .Some(1) { return (false, false) }
+                let found = false
+                for j in order { for k in g.block(blood.Ordinal.of(j)).ops { if g.op(k) is .Fill { dst: d, src: s } && root_of(g.place(d)) == other && g.place(d).steps.is_empty() { made = s; at = j; found = true } } }
+                if !found { return (false, false) }
+            }
+            let good = false
+            for j in order {
+                for k in g.block(blood.Ordinal.of(j)).ops {
+                    let .Pure { dst: d, scalar: .Binary { op }, args, traps } = g.op(k) else { continue }
+                    if d != made || args.len() != 2 || !traps || !(op is .Add) { continue }
+                    let ones: Vec<bool> = [false, false]
+                    let me_at: Vec<bool> = [false, false]
+                    for x in 0..2u64 {
+                        let .Temp { temp } = args[x] else { continue }
+                        if read_in(g, temp, order) is .Some((r, _)) && r == me { me_at[x] = true }
+                        for q in order { for y in g.block(blood.Ordinal.of(q)).ops { if g.op(y) is .Pure { dst: z, scalar: .Lit { bits }, .. } && z == temp && bits >= 1 && bits <= 127 { ones[x] = true } } }
+                    }
+                    if (me_at[0] && ones[1]) || (me_at[1] && ones[0]) { good = true }
+                }
+            }
+            if !good { return (false, false) }
+            steps += 1
+            where_ = i
+            from_ = at
+        }
+    }
+    if steps != 1 { return (steps > 0, false) }
+    // One way back, which every round takes, and one way into the round's first block.
+    let latches = [p for p in preds[head] if blocks.contains(p)]
+    let .Branch { cond, yes, no } = g.block(blood.Ordinal.of(head)).term else { return (true, false) }
+    if latches.len() != 1 || latches[0] != where_ || !blocks.contains(ix(yes)) || blocks.contains(ix(no)) || from_ != ix(yes) { return (true, false) }
+    if read_in(g, cond, order).is_some() { return (true, false) }
+    for id in g.block(blood.Ordinal.of(head)).ops {
+        if g.op(id) is .Pure { dst, scalar: .Binary { op: .Lt }, args, .. } && dst == cond && args.len() == 2 && args[0] is .Temp { temp: x } && args[1] is .Temp { temp: y } {
+            let a = read_in(g, x, order) ?? return (true, false)
+            let b = read_in(g, y, order) ?? return (true, false)
+            if a.0 == me && here.get_cloned(b.0).is_none() { return (true, true) }
+        }
+    }
+    (true, false)
+}

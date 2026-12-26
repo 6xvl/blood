@@ -38,7 +38,8 @@ jobs:
           git fetch -q --depth 1 https://github.com/anthropics/rattle "$RATTLE" && git checkout -q FETCH_HEAD
           cd antt && cargo build --release --bin antt
       - name: Build bprove
-        run: blood build bprove.main -o "$RUNNER_TEMP/bprove"
+        # A release build is refused: it holds only part of the compiler.
+        run: blood build --dev --opt 2 bprove.main -o "$RUNNER_TEMP/bprove"
       - name: Unit tests
         run: blood test "bprove.*"
       - name: Contracts
@@ -46,6 +47,7 @@ jobs:
           export ANTT_HOME=$HOME/rattle/antt BPROVE=$RUNNER_TEMP/bprove
           bash apps/bprove/prove-refuses.sh
           bash apps/bprove/check-contracts.sh
+          python3 apps/bprove/edges.py --jobs 4   # every operation in ops.blood against compiled code
 
   windows:
     runs-on: windows-2025
@@ -77,7 +79,7 @@ jobs:
         shell: cmd
         run: |
           for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
-          blood build bprove.main -o "%RUNNER_TEMP%\bprove" || exit /b 1
+          blood build --dev --opt 2 bprove.main -o "%RUNNER_TEMP%\bprove" || exit /b 1
           blood test "bprove.*"
       - name: Contracts
         shell: bash
@@ -85,3 +87,4 @@ jobs:
           export ANTT_HOME="$(cygpath -w ~/rattle/antt)" BPROVE="$(cygpath -u "$RUNNER_TEMP")/bprove.exe"
           bash apps/bprove/prove-refuses.sh
           bash apps/bprove/check-contracts.sh
+          PYTHONIOENCODING=utf8 python apps/bprove/edges.py --jobs 4

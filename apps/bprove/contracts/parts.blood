@@ -1,0 +1,15 @@
+/// What `reach.blood` uses from another file.
+namespace parts
+
+pub const LIMIT: u64 = 100
+pub const TABLE: [u8; 4] = [1, 2, 4, 8]
+
+pub enum Size { Small, Large { by: u64 } }
+pub struct Point { pub x: u32, pub y: u32 }
+
+pub fn half(a: u64) -> u64 { a / 2 }
+pub fn capped(a: u64) -> u64 ensures { r => r <= LIMIT && r <= a } { if a < LIMIT { a } else { LIMIT } }
+pub fn needs_room(a: u64) -> u64 requires a < LIMIT { a + 1 }
+
+/// False, so whatever rests on it is CONDITIONAL. a = 0
+pub fn liar(a: u64) -> u64 ensures { r => r > a } { a }

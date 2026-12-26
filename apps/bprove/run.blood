@@ -37,16 +37,30 @@ priv fn real(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
 
 /// bprove doesn't check types or ownership, so a verdict on code that Blood refuses would mean nothing. The file is named, not
 /// just its folder: Blood then also refuses one that no package loads.
-priv fn blood_accepts(file: str) needs { std.sys.Process } fails { std.sys.IoError, NoVerdicts } {
-    let cmd = std.sys.command("blood")
+priv fn blood_accepts(blood_exe: str, file: str) needs { std.sys.Process } fails { std.sys.IoError, NoVerdicts } {
+    let cmd = std.sys.command(blood_exe)
     cmd.args = ["check", file.clone()]
     cmd.cwd = std.path.parent_in(std.path.host_flavor(), file) ?? ""
     let out = std.sys.Process.run_status(cmd)?
     if !(out.status is .Code { code: 0 }) { fail NoVerdicts { why: "${out.stdout}${out.stderr}\n$file must pass blood check first" } }
 }
 
+/// The text of each file, once `blood check` has passed all of them.
+fn accepted(blood_exe: str, paths: Vec<str>) -> Vec<Source> needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed, NoVerdicts } {
+    let sources: Vec<Source> = []
+    for p in paths { sources.push(Source { path: p.clone(), text: std.sys.Fs.read_text(p)? }) }
+    if std.sys.Env.var_non_empty("BPROVE_CHECKED") is .None {
+        for p in paths { blood_accepts(blood_exe, p)? }
+        // A file that was saved meanwhile may not be the one that Blood accepted.
+        for s in sources {
+            if std.sys.Fs.read_text(s.path)? != s.text { fail NoVerdicts { why: "${s.path} changed while blood check read it" } }
+        }
+    }
+    sources
+}
+
 /// The report on `files`, and whether everything in them is proved.
-pub fn verdicts(files: Vec<str>) -> (str, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed, NoVerdicts } {
+pub fn verdicts(files: Vec<str>) -> (str, bool) needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.sys.Env } fails { std.sys.IoError, std.Malformed, NoVerdicts } {
     if files.is_empty() { fail NoVerdicts { why: "usage: bprove FILE.blood.." } }
     let paths: Vec<str> = []
     for f in files { paths.push(real(f)?) }
@@ -62,21 +76,15 @@ pub fn verdicts(files: Vec<str>) -> (str, bool) needs { std.sys.Fs, std.sys.Proc
             .None => fail NoVerdicts { why: "BPROVE_WORK must name a folder: this user has no cache folder" },
         },
     }
+    let .Some(blood_exe) = std.sys.which("blood", .BinaryOnly) else { fail NoVerdicts { why: "`blood` is not on PATH" } }
+    try { pinned(blood_exe)? } catch { NoLoad { why } => fail NoVerdicts { why }, _ => ? }
     std.sys.Fs.make_dir_all(under(work, ["src"]))?
     let dir = real(work)?
     // One run at a time per folder: two would check each other's theorems. The system drops the lock when its holder dies.
     std.sys.Fs.with_lock(under(dir, ["lock"]), .Exclusive, || {
-        let sources: Vec<Source> = []
-        for p in paths { sources.push(Source { path: p.clone(), text: std.sys.Fs.read_text(p)? }) }
-        if std.sys.Env.var_non_empty("BPROVE_CHECKED") is .None {
-            for p in paths { blood_accepts(p)? }
-            // A file that was saved meanwhile may not be the one that Blood accepted.
-            for s in sources {
-                if std.sys.Fs.read_text(s.path)? != s.text { fail NoVerdicts { why: "${s.path} changed while blood check read it" } }
-            }
-        }
+        let sources = accepted(blood_exe, paths)?
         std.sys.write_text(under(dir, ["antt-project.json"]), project(home)?)?
-        prove_all(antt, dir, sources)?
+        prove_all(antt, dir, blood_exe, sources)?
     })?
 }
 
@@ -87,13 +95,13 @@ pub fn status_of(out: std.sys.Output) -> Option<u8> {
 }
 
 /// The work is done in a second process, so that a crash there, even of the stack, still ends with 2.
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
     let args = std.os.args()
     let why = try {
         if !args.is_empty() && args[0] == "--in-child" {
             let files: Vec<str> = []
             for i in 1..args.len() { files.push(args[i].clone()) }
-            let (said, proved) = verdicts(files)?
+            let (said, proved) = provide { std.tasks.PoolTasks } { verdicts(files)? }
             std.sys.Stdio.write_out(said)?
             return if proved { 0 } else { 1 }
         }

@@ -1,0 +1,436 @@
+/// What Blood's operators and built-in operations do, and when they trap: three tables, and the code that reads them. This is
+/// the part to distrust first. `edges.py` compares it with compiled code at the edges of every type. An operation, sign or
+/// mode without a row in `RESULTS` is Unsupported.
+///
+/// Conditions are about naturals. In them `A`, `B` and `C` are the operands in order, `N` and `M` the lengths of the first
+/// and second, `T` the largest stored number of the first operand's type, `H` what that type is shifted by when it is signed
+/// (so `A - H` is the number meant), `W` its number of bits, and `Z` what the type of `B` is shifted by. ` ∧ ` is "and".
+namespace bprove
+
+@derive(Eq, Copy)
+pub enum Rule {
+    Add, Sub, Mul, Div, Rem, Shl, Shr, BitAnd, BitOr, BitXor, Neg, Not
+    Eq, Ne, Lt, Le, Gt, Ge
+    /// The first operand itself.
+    Same
+    /// Some value of the result's type.
+    Unknown
+    /// The length of `A`.
+    Length
+    /// An item of `A`, about which nothing is known.
+    Item
+    /// Puts an item in `A`.
+    Store
+    /// Exchanges two items of `A`.
+    Swap
+    /// `A` gets one item more.
+    Push
+    /// `A` loses its last item, the result.
+    Pop
+    /// `A` keeps at most `B` items.
+    Cut
+    /// The items of `A` from `B` up to `C`.
+    Window
+    /// As `Window`, for text.
+    Text
+    /// `A` only looked at: the same value, or a text as its bytes.
+    Lent
+    /// `A` followed by `B`.
+    Join
+    /// `A` grows by `B`.
+    Append
+    /// An empty list.
+    Empty
+    /// `A` copies of an item.
+    Filled
+    /// `A` in another number type: a whole number keeps the low bits.
+    Cast
+    /// Arithmetic that wraps in every function.
+    WrapAdd
+    WrapSub
+    WrapMul
+}
+
+/// Of the first operand.
+@derive(Eq, Copy)
+pub enum Sign { Any, Plain, Signed }
+
+/// `Wrap` is on inside `@overflow(wrap)`.
+@derive(Eq, Copy)
+pub enum Mode { Any, Checked, Wrap }
+
+/// The operation traps when `when` holds. Past it, `then` does. With `unsure`, `when` says only that it may trap.
+pub struct TrapRow { pub rule: Rule, pub sign: Sign, pub mode: Mode, pub when: str, pub then: str, pub what: str, pub unsure: bool = false }
+
+pub const TRAPS: [TrapRow; 31] = [
+    TrapRow { rule: .Add, sign: .Plain, mode: .Checked, when: "T < (A + B)", then: "(A + B) ≤ T", what: "`+` does not overflow" },
+    TrapRow { rule: .Add, sign: .Signed, mode: .Checked, when: "(A + B) < H", then: "H ≤ (A + B)", what: "`+` does not overflow" },
+    TrapRow { rule: .Add, sign: .Signed, mode: .Checked, when: "(T + H) < (A + B)", then: "(A + B) ≤ (T + H)", what: "`+` does not overflow" },
+    TrapRow { rule: .Sub, sign: .Plain, mode: .Checked, when: "A < B", then: "B ≤ A", what: "`-` does not go below zero" },
+    TrapRow { rule: .Sub, sign: .Signed, mode: .Checked, when: "(A + H) < B", then: "B ≤ (A + H)", what: "`-` does not overflow" },
+    TrapRow { rule: .Sub, sign: .Signed, mode: .Checked, when: "(T + B) < (A + H)", then: "(A + H) ≤ (T + B)", what: "`-` does not overflow" },
+    TrapRow { rule: .Mul, sign: .Plain, mode: .Checked, when: "T < (A * B)", then: "(A * B) ≤ T", what: "`*` does not overflow" },
+    // With A = a + H and B = b + H: a*b + H + H*(A + B) = A*B + H*H + H.
+    TrapRow { rule: .Mul, sign: .Signed, mode: .Checked, when: "(((A * B) + (H * H)) + H) < (H * (A + B))", then: "(H * (A + B)) ≤ (((A * B) + (H * H)) + H)", what: "`*` does not overflow" },
+    TrapRow { rule: .Mul, sign: .Signed, mode: .Checked, when: "(T + (H * (A + B))) < (((A * B) + (H * H)) + H)", then: "(((A * B) + (H * H)) + H) ≤ (T + (H * (A + B)))", what: "`*` does not overflow" },
+    TrapRow { rule: .Neg, sign: .Signed, mode: .Checked, when: "A < 1", then: "1 ≤ A", what: "`-` does not overflow" },
+    // Wrapping changes nothing about these.
+    TrapRow { rule: .Div, sign: .Plain, mode: .Any, when: "B < 1", then: "1 ≤ B", what: "no division by zero" },
+    TrapRow { rule: .Rem, sign: .Plain, mode: .Any, when: "B < 1", then: "1 ≤ B", what: "no division by zero" },
+    TrapRow { rule: .Div, sign: .Signed, mode: .Any, when: "B = H", then: "", what: "no division by zero" },
+    TrapRow { rule: .Rem, sign: .Signed, mode: .Any, when: "B = H", then: "", what: "no division by zero" },
+    TrapRow { rule: .Div, sign: .Signed, mode: .Any, when: "A < 1 ∧ (B + 1) = H", then: "", what: "`/` does not overflow" },
+    TrapRow { rule: .Rem, sign: .Signed, mode: .Any, when: "A < 1 ∧ (B + 1) = H", then: "", what: "`/` does not overflow" },
+    // A count below zero traps as well. Wrapping keeps the low bits of the count instead.
+    TrapRow { rule: .Shl, sign: .Any, mode: .Checked, when: "B < Z", then: "Z ≤ B", what: "shift is smaller than the number of bits" },
+    TrapRow { rule: .Shr, sign: .Any, mode: .Checked, when: "B < Z", then: "Z ≤ B", what: "shift is smaller than the number of bits" },
+    TrapRow { rule: .Shl, sign: .Any, mode: .Checked, when: "(Z + W) ≤ B", then: "B < (Z + W)", what: "shift is smaller than the number of bits" },
+    TrapRow { rule: .Shr, sign: .Any, mode: .Checked, when: "(Z + W) ≤ B", then: "B < (Z + W)", what: "shift is smaller than the number of bits" },
+    TrapRow { rule: .Item, sign: .Any, mode: .Any, when: "N ≤ B", then: "B < N", what: "index stays inside the list" },
+    TrapRow { rule: .Store, sign: .Any, mode: .Any, when: "N ≤ B", then: "B < N", what: "index stays inside the list" },
+    TrapRow { rule: .Swap, sign: .Any, mode: .Any, when: "N ≤ B", then: "B < N", what: "index stays inside the list" },
+    TrapRow { rule: .Swap, sign: .Any, mode: .Any, when: "N ≤ C", then: "C < N", what: "index stays inside the list" },
+    TrapRow { rule: .Pop, sign: .Any, mode: .Any, when: "N < 1", then: "1 ≤ N", what: "there is a last item to take" },
+    TrapRow { rule: .Window, sign: .Any, mode: .Any, when: "C < B", then: "B ≤ C", what: "the slice starts before it ends" },
+    TrapRow { rule: .Text, sign: .Any, mode: .Any, when: "C < B", then: "B ≤ C", what: "the slice starts before it ends" },
+    TrapRow { rule: .Window, sign: .Any, mode: .Any, when: "N < C", then: "C ≤ N", what: "the slice stays inside the list" },
+    TrapRow { rule: .Text, sign: .Any, mode: .Any, when: "N < C", then: "C ≤ N", what: "the slice stays inside the list" },
+    // Which bytes are inside a character is unknown, so only both ends of the text are safe.
+    TrapRow { rule: .Text, sign: .Any, mode: .Any, when: "1 ≤ B ∧ B < N", then: "", what: "the slice does not cut a character in two", unsure: true },
+    TrapRow { rule: .Text, sign: .Any, mode: .Any, when: "1 ≤ C ∧ C < N", then: "", what: "the slice does not cut a character in two", unsure: true },
+]
+
+/// One way an operation that doesn't trap can end: `value` is its result, or the new length for an operation on a list.
+/// `P`, `D`, `Q` and `R` are numbers of the type of `A` that `where_` pins down, `L` is one of which it only says something.
+pub struct ResultRow { pub rule: Rule, pub sign: Sign, pub mode: Mode, pub value: str, pub where_: str }
+
+pub const RESULTS: [ResultRow; 48] = [
+    ResultRow { rule: .Add, sign: .Plain, mode: .Checked, value: "(A + B)", where_: "" },
+    ResultRow { rule: .Add, sign: .Plain, mode: .Wrap, value: "R", where_: "(A + B) = (((T + 1) * Q) + R)" },
+    ResultRow { rule: .Add, sign: .Signed, mode: .Checked, value: "((A + B) - H)", where_: "" },
+    ResultRow { rule: .Add, sign: .Signed, mode: .Wrap, value: "R", where_: "((A + B) + H) = (((T + 1) * Q) + R)" },
+    ResultRow { rule: .Sub, sign: .Plain, mode: .Checked, value: "(A - B)", where_: "" },
+    ResultRow { rule: .Sub, sign: .Plain, mode: .Wrap, value: "R", where_: "((A + (T + 1)) - B) = (((T + 1) * Q) + R)" },
+    ResultRow { rule: .Sub, sign: .Signed, mode: .Checked, value: "((A + H) - B)", where_: "" },
+    ResultRow { rule: .Sub, sign: .Signed, mode: .Wrap, value: "R", where_: "(((A + H) + (T + 1)) - B) = (((T + 1) * Q) + R)" },
+    ResultRow { rule: .Mul, sign: .Plain, mode: .Checked, value: "(A * B)", where_: "" },
+    ResultRow { rule: .Mul, sign: .Plain, mode: .Wrap, value: "R", where_: "(A * B) = (((T + 1) * Q) + R)" },
+    ResultRow { rule: .Mul, sign: .Signed, mode: .Checked, value: "R", where_: "(R + (H * (A + B))) = (((A * B) + (H * H)) + H)" },
+    // H*H is a whole number of turns, and no product is further below zero.
+    ResultRow { rule: .Mul, sign: .Signed, mode: .Wrap, value: "R", where_: "((((T + 1) * Q) + R) + (H * (A + B))) = ((((A * B) + (H * H)) + H) + (H * H))" },
+    ResultRow { rule: .Neg, sign: .Signed, mode: .Checked, value: "((H + H) - A)", where_: "" },
+    ResultRow { rule: .Neg, sign: .Signed, mode: .Wrap, value: "R", where_: "((H + H) - A) = (((T + 1) * Q) + R)" },
+    ResultRow { rule: .Not, sign: .Any, mode: .Any, value: "(T - A)", where_: "" },
+    ResultRow { rule: .Div, sign: .Plain, mode: .Any, value: "Q", where_: "A = ((B * Q) + R) ∧ R < B" },
+    ResultRow { rule: .Rem, sign: .Plain, mode: .Any, value: "R", where_: "A = ((B * Q) + R) ∧ R < B" },
+    // Divide the sizes P and D, then put the sign back: Blood rounds toward zero.
+    ResultRow { rule: .Div, sign: .Signed, mode: .Any, value: "(H + Q)", where_: "A = (H + P) ∧ B = (H + D) ∧ 1 ≤ D ∧ P = ((D * Q) + R) ∧ R < D" },
+    ResultRow { rule: .Div, sign: .Signed, mode: .Any, value: "(H - Q)", where_: "A = (H + P) ∧ (B + D) = H ∧ 1 ≤ D ∧ P = ((D * Q) + R) ∧ R < D" },
+    ResultRow { rule: .Div, sign: .Signed, mode: .Any, value: "(H - Q)", where_: "(A + P) = H ∧ 1 ≤ P ∧ B = (H + D) ∧ 1 ≤ D ∧ P = ((D * Q) + R) ∧ R < D" },
+    ResultRow { rule: .Div, sign: .Signed, mode: .Any, value: "(H + Q)", where_: "(A + P) = H ∧ 1 ≤ P ∧ (B + D) = H ∧ 1 ≤ D ∧ P = ((D * Q) + R) ∧ R < D ∧ (H + Q) ≤ T" },
+    ResultRow { rule: .Rem, sign: .Signed, mode: .Any, value: "(H + R)", where_: "A = (H + P) ∧ B = (H + D) ∧ 1 ≤ D ∧ P = ((D * Q) + R) ∧ R < D" },
+    ResultRow { rule: .Rem, sign: .Signed, mode: .Any, value: "(H + R)", where_: "A = (H + P) ∧ (B + D) = H ∧ 1 ≤ D ∧ P = ((D * Q) + R) ∧ R < D" },
+    ResultRow { rule: .Rem, sign: .Signed, mode: .Any, value: "(H - R)", where_: "(A + P) = H ∧ 1 ≤ P ∧ B = (H + D) ∧ 1 ≤ D ∧ P = ((D * Q) + R) ∧ R < D" },
+    ResultRow { rule: .Rem, sign: .Signed, mode: .Any, value: "(H - R)", where_: "(A + P) = H ∧ 1 ≤ P ∧ (B + D) = H ∧ 1 ≤ D ∧ P = ((D * Q) + R) ∧ R < D" },
+    ResultRow { rule: .Shl, sign: .Any, mode: .Any, value: "L", where_: "" },
+    ResultRow { rule: .BitXor, sign: .Any, mode: .Any, value: "L", where_: "" },
+    ResultRow { rule: .Shr, sign: .Signed, mode: .Any, value: "L", where_: "" },
+    ResultRow { rule: .BitAnd, sign: .Signed, mode: .Any, value: "L", where_: "" },
+    ResultRow { rule: .BitOr, sign: .Signed, mode: .Any, value: "L", where_: "" },
+    ResultRow { rule: .Shr, sign: .Plain, mode: .Any, value: "L", where_: "L ≤ A" },
+    ResultRow { rule: .BitAnd, sign: .Plain, mode: .Any, value: "L", where_: "L ≤ A ∧ L ≤ B" },
+    ResultRow { rule: .BitOr, sign: .Plain, mode: .Any, value: "L", where_: "A ≤ L ∧ B ≤ L" },
+    ResultRow { rule: .Item, sign: .Any, mode: .Any, value: "", where_: "" },
+    ResultRow { rule: .Store, sign: .Any, mode: .Any, value: "", where_: "" },
+    ResultRow { rule: .Swap, sign: .Any, mode: .Any, value: "", where_: "" },
+    ResultRow { rule: .Lent, sign: .Any, mode: .Any, value: "N", where_: "" },
+    ResultRow { rule: .Length, sign: .Any, mode: .Any, value: "N", where_: "" },
+    // Growing past a u64 stops with `arena_out_of_memory`, also when the items take no room.
+    ResultRow { rule: .Push, sign: .Any, mode: .Any, value: "(N + 1)", where_: "(N + 1) ≤ T" },
+    ResultRow { rule: .Pop, sign: .Any, mode: .Any, value: "(N - 1)", where_: "" },
+    ResultRow { rule: .Cut, sign: .Any, mode: .Any, value: "B", where_: "B < N" },
+    ResultRow { rule: .Cut, sign: .Any, mode: .Any, value: "N", where_: "N ≤ B" },
+    ResultRow { rule: .Window, sign: .Any, mode: .Any, value: "(C - B)", where_: "" },
+    ResultRow { rule: .Text, sign: .Any, mode: .Any, value: "(C - B)", where_: "" },
+    ResultRow { rule: .Join, sign: .Any, mode: .Any, value: "(N + M)", where_: "(N + M) ≤ T" },
+    ResultRow { rule: .Append, sign: .Any, mode: .Any, value: "(N + M)", where_: "(N + M) ≤ T" },
+    ResultRow { rule: .Empty, sign: .Any, mode: .Any, value: "0", where_: "" },
+    ResultRow { rule: .Filled, sign: .Any, mode: .Any, value: "A", where_: "" },
+]
+
+/// The ways a comparison of numbers is true, and those in which it is false. ` ∨ ` is "or".
+pub struct CompareRow { pub rule: Rule, pub yes: str, pub no: str }
+
+pub const COMPARES: [CompareRow; 6] = [
+    CompareRow { rule: .Lt, yes: "A < B", no: "B ≤ A" },
+    CompareRow { rule: .Le, yes: "A ≤ B", no: "B < A" },
+    CompareRow { rule: .Gt, yes: "B < A", no: "A ≤ B" },
+    CompareRow { rule: .Ge, yes: "B ≤ A", no: "A < B" },
+    CompareRow { rule: .Eq, yes: "A = B", no: "A < B ∨ B < A" },
+    CompareRow { rule: .Ne, yes: "A < B ∨ B < A", no: "A = B" },
+]
+
+/// Which rule a built-in operation follows.
+pub struct OpRow { pub id: blood.intrinsics.IntrinsicId, pub rule: Rule }
+
+pub const OPS: [OpRow; 37] = [
+    OpRow { id: .Lend, rule: .Lent },
+    OpRow { id: .BlackBox, rule: .Same },
+    OpRow { id: .BufLen, rule: .Length },
+    OpRow { id: .SliceLen, rule: .Length },
+    OpRow { id: .StrLen, rule: .Length },
+    OpRow { id: .BufGet, rule: .Item },
+    OpRow { id: .StrByte, rule: .Item },
+    OpRow { id: .BufSet, rule: .Store },
+    OpRow { id: .BufSwap, rule: .Swap },
+    OpRow { id: .SliceSwap, rule: .Swap },
+    OpRow { id: .BufPush, rule: .Push },
+    OpRow { id: .BufPop, rule: .Pop },
+    OpRow { id: .BufTruncate, rule: .Cut },
+    OpRow { id: .BufSlice, rule: .Window },
+    OpRow { id: .SliceSub, rule: .Window },
+    // Lends the same items. Its base keeps its length, and what items hold is never known here.
+    OpRow { id: .BufSliceMut, rule: .Window },
+    OpRow { id: .StrSlice, rule: .Text },
+    OpRow { id: .StrConcat, rule: .Join },
+    OpRow { id: .StrPush, rule: .Append },
+    OpRow { id: .BufNew, rule: .Empty },
+    OpRow { id: .BufFilled, rule: .Filled },
+    OpRow { id: .Cast, rule: .Cast },
+    OpRow { id: .WrappingAdd, rule: .WrapAdd },
+    OpRow { id: .WrappingSub, rule: .WrapSub },
+    OpRow { id: .WrappingMul, rule: .WrapMul },
+    OpRow { id: .Popcount, rule: .Unknown },
+    OpRow { id: .LeadingZeros, rule: .Unknown },
+    OpRow { id: .TrailingZeros, rule: .Unknown },
+    OpRow { id: .SwapBytes, rule: .Unknown },
+    OpRow { id: .RotateLeft, rule: .Unknown },
+    OpRow { id: .RotateRight, rule: .Unknown },
+    OpRow { id: .MulHi, rule: .Unknown },
+    OpRow { id: .StrFromChar, rule: .Unknown },
+    OpRow { id: .F64Sqrt, rule: .Unknown },
+    OpRow { id: .F64Abs, rule: .Unknown },
+    OpRow { id: .F32Sqrt, rule: .Unknown },
+    OpRow { id: .F32Abs, rule: .Unknown },
+]
+
+/// The rule of an operator, None for one that isn't modelled.
+pub fn operator(op: std.meta.BinOp) -> Option<Rule> {
+    match op {
+        .Add => .Some(.Add), .Sub => .Some(.Sub), .Mul => .Some(.Mul), .Div => .Some(.Div), .Rem => .Some(.Rem)
+        .Shl => .Some(.Shl), .Shr => .Some(.Shr), .BitAnd => .Some(.BitAnd), .BitOr => .Some(.BitOr), .BitXor => .Some(.BitXor)
+        .Eq => .Some(.Eq), .Ne => .Some(.Ne), .Lt => .Some(.Lt), .Le => .Some(.Le), .Gt => .Some(.Gt), .Ge => .Some(.Ge)
+        _ => .None
+    }
+}
+
+pub fn rule_of(id: blood.intrinsics.IntrinsicId) -> Option<Rule> {
+    for r in OPS { if r.id == id { return .Some(r.rule) } }
+    .None
+}
+
+/// Whether the first operand keeps its length, so that nothing known about it is lost.
+pub fn keeps_length(r: Rule) -> bool { !(r == .Push || r == .Pop || r == .Cut || r == .Append) }
+
+/// Number `bits` of type `ty` as the model stores it, or None when `ty` isn't a whole number.
+pub fn stored(bits: u64, ty: str) -> Option<str> {
+    let top = ceil(ty) ?? return .None
+    let mask = std.u64.MAX
+    if top == "255" { mask = 255 } else if top == "65535" { mask = 65535 } else if top == "4294967295" { mask = 4294967295 }
+    let half: u64 = if shift_of(ty).is_empty() { 0 } else { mask / 2 + 1 }
+    .Some("${bits.wrapping_add(half) & mask}")
+}
+
+/// `t` with its letters replaced.
+priv fn fill(t: str, with: Vec<(u8, str)>) -> str {
+    let out = ""
+    let from: u64 = 0
+    for i in 0..t.len() {
+        if t.byte(i) < 'A' || t.byte(i) > 'Z' { continue }
+        out.push(t[from..i])
+        for w in with { if w.0 == t.byte(i) { out.push(w.1) } }
+        from = i + 1
+    }
+    out.push(t[from..t.len()])
+    out
+}
+
+priv fn atoms(t: str, with: Vec<(u8, str)>) -> Vec<str> {
+    let out: Vec<str> = []
+    if t.is_empty() { return out }
+    for x in t.split(" ∧ ") {
+        let sides = x.split(" = ")
+        out.push(if sides.len() == 2 { same(fill(sides[0], with), fill(sides[1], with)) } else { fill(x, with) })
+    }
+    out
+}
+
+/// What the letters stand for when the operands are `args`.
+priv fn letters(args: Vec<Val>) -> Vec<(u8, str)> {
+    let out: Vec<(u8, str)> = []
+    let names: [u8; 3] = ['A', 'B', 'C']
+    let lens: [u8; 3] = ['N', 'M', 'K']
+    for i in 0..std.num.min(args.len(), 3) {
+        if is_num(args[i]) { out.push((names[i], args[i].num.clone())) }
+        if args[i].kind == "str" || args[i].kind.starts_with("list:") { out.push((lens[i], args[i].parts[0].val.num.clone())) }
+    }
+    let ty = if !args.is_empty() && is_num(args[0]) { args[0].ty.clone() } else { "u64" }
+    out.push(('T', ceil(ty) ?? ""))
+    out.push(('H', shift_of(ty)))
+    out.push(('W', if ty.ends_with("8") { "8" } else { ty[ty.len() - 2..ty.len()].clone() }))
+    if args.len() > 1 { let z = shift_of(args[1].ty); out.push(('Z', if z.is_empty() { "0" } else { z })) }
+    out
+}
+
+/// Every way `rule` can end on operands that `letters` can read: owe what its traps ask, then give each row's value.
+priv fn apply(rule: Rule, wraps: bool, args: Vec<Val>, mut cx: Cx, st: State, at: u32) -> Vec<(State, str)> fails { Unsupported } {
+    let with = letters(args)
+    let ty = if !args.is_empty() && is_num(args[0]) { args[0].ty.clone() } else { "u64" }
+    let sign: Sign = if shift_of(ty).is_empty() { .Plain } else { .Signed }
+    let mode: Mode = if wraps { .Wrap } else { .Checked }
+    let past = st.clone()
+    for r in TRAPS {
+        if r.rule != rule || (r.sign != .Any && r.sign != sign) || (r.mode != .Any && r.mode != mode) { continue }
+        if !cx.assume {
+            let s = past.clone()
+            if r.unsure { let _ = maybe(mut cx, mut s)? }
+            cx.goals.push(goal(r.what, at, with_all(s, atoms(r.when, with))))
+        }
+        past = with_all(past, atoms(r.then, with))
+    }
+    let out: Vec<(State, str)> = []
+    for r in RESULTS {
+        if r.rule != rule || (r.sign != .Any && r.sign != sign) || (r.mode != .Any && r.mode != mode) { continue }
+        let s = past.clone()
+        let more = with.clone()
+        let text = "${r.value} ${r.where_}"
+        let unknown: [(u8, str); 4] = [('P', "P"), ('D', "D"), ('Q', "Q"), ('R', "R")]
+        for u in unknown { if text.contains(u.1) { more.push((u.0, derived(mut cx, mut s, ty).num)) } }
+        if text.contains("L") { more.push(('L', fresh(mut cx, mut s, ty, "")?.num)) }
+        out.push((with_all(s, atoms(r.where_, more)), fill(r.value, more)))
+    }
+    out
+}
+
+/// Every way arithmetic `rule` on numbers can end.
+pub fn arith(rule: Rule, wraps: bool, args: Vec<Val>, mut cx: Cx, st: State, at: u32) -> Vec<(State, Val)> fails { Unsupported } {
+    for a in args { if !is_num(a) && !is_float(a) { fail no(at, "expected numbers here") } }
+    // Rounding is not modelled, so what comes out of a float is unknown.
+    if is_float(args[0]) { return [(st.clone(), Val { kind: args[0].kind.clone() })] }
+    let shift = rule == .Shl || rule == .Shr
+    if !shift && args.len() > 1 && args[0].ty != args[1].ty { fail no(at, "this operator is not modelled on two types") }
+    let out: Vec<(State, Val)> = [(r.0.clone(), number(r.1, args[0].ty)) for r in apply(rule, wraps, args, mut cx, st, at)?]
+    if out.is_empty() { fail no(at, "this operator is not modelled") }
+    out
+}
+
+pub fn compare(rule: Rule, a: Val, b: Val, mut cx: Cx, st0: State, at: u32) -> (State, Val) fails { Unsupported } {
+    let st = st0.clone()
+    if is_float(a) && is_float(b) { let v = maybe(mut cx, mut st)?; return (move st, move v) }
+    if is_num(a) && is_num(b) && a.ty == b.ty {
+        let with = letters([a.clone(), b.clone()])
+        for r in COMPARES {
+            if r.rule == rule { return (move st, Val { yes: [atoms(w, with) for w in r.yes.split(" ∨ ")], no: [atoms(w, with) for w in r.no.split(" ∨ ")] }) }
+        }
+    }
+    if a.unit || b.unit || a.kind != b.kind || is_num(a) || is_num(b) || !(rule == .Eq || rule == .Ne) { fail no(at, "this comparison is not modelled") }
+    let equal: Vec<Vec<str>> = []
+    let differ: Vec<Vec<str>> = []
+    if is_bool(a) {
+        equal = both_ways(a.yes, b.yes)
+        for w in both_ways(a.no, b.no) { equal.push(w.clone()) }
+        differ = both_ways(a.yes, b.no)
+        for w in both_ways(a.no, b.yes) { differ.push(w.clone()) }
+    } else {
+        if a.kind != "str" && !a.kind.starts_with("list:") { fail no(at, "this comparison is not modelled") }
+        // Equal texts and lists have equal lengths; the rest is unknown.
+        let m = maybe(mut cx, mut st)?
+        equal = m.yes.clone()
+        equal[0].push(same(a.parts[0].val.num, b.parts[0].val.num))
+        differ = m.no.clone()
+    }
+    (move st, if rule == .Eq { Val { yes: move equal, no: move differ } } else { Val { yes: move differ, no: move equal } })
+}
+
+priv fn is_list(v: Val) -> bool { v.kind == "str" || v.kind.starts_with("list:") }
+priv fn is_index(v: Val) -> bool { is_num(v) && v.ty == "u64" }
+
+/// Every way built-in operation `rule` can end: the state, its result of type `tag`, and what its first operand is then.
+pub fn operate(rule: Rule, args: Vec<Val>, tag: str, mut cx: Cx, st: State, at: u32) -> Vec<(State, Val, Val)> fails { Unsupported } {
+    // How many operands there are, whether the first is a list, and which are indexes.
+    let (need, list, index): (u64, bool, str) = match rule {
+        .Unknown => (args.len(), false, "")
+        .Empty => (0, false, "")
+        .Same | .Lent | .Cast => (1, false, "")
+        .Length | .Pop => (1, true, "")
+        .Push => (2, true, "")
+        .Join | .Append => (2, true, "")
+        .Item | .Cut => (2, true, "1")
+        .Filled => (2, false, "0")
+        .WrapAdd | .WrapSub | .WrapMul => (2, false, "")
+        .Store => (3, true, "1")
+        .Swap | .Window | .Text => (3, true, "12")
+        _ => fail no(at, "this operation is not modelled")
+    }
+    if args.len() != need || (list && !is_list(args[0])) { fail no(at, "these operands are not modelled") }
+    for i in 0..args.len() { if index.contains("$i") && !is_index(args[i]) { fail no(at, "this index is not modelled") } }
+    if (rule == .Join || rule == .Append) && !is_list(args[1]) { fail no(at, "these operands are not modelled") }
+    let kind = bare(tag)
+    let first = if args.is_empty() { nothing() } else { args[0].clone() }
+    let s = st.clone()
+    match rule {
+        .Same => return [(move s, first.clone(), first.clone())]
+        .Lent if tag_of(first) == kind => return [(move s, first.clone(), first.clone())]
+        .Lent if first.kind != "str" || !kind.starts_with("list:") => fail no(at, "these operands are not modelled")
+        .Unknown => { let v = fresh(mut cx, mut s, tag, "")?; return [(move s, move v, move first)] }
+        .Cast => { let (s2, v) = cast(first, kind, mut cx, s, at)?; return [(move s2, move v, move first)] }
+        .WrapAdd | .WrapSub | .WrapMul => return [(r.0.clone(), r.1.clone(), first.clone()) for r in arith(if rule == .WrapAdd { .Add } else if rule == .WrapSub { .Sub } else { .Mul }, true, args, mut cx, s, at)?]
+        _ => ()
+    }
+    let out: Vec<(State, Val, Val)> = []
+    let ends = apply(rule, false, args, mut cx, s, at)?
+    if ends.is_empty() { fail no(at, "this operation is not modelled") }
+    for e in ends {
+        let s2 = e.0.clone()
+        match rule {
+            .Item => { let v = fresh(mut cx, mut s2, tag, "")?; out.push((move s2, move v, first.clone())) }
+            .Store | .Swap => out.push((move s2, nothing(), first.clone()))
+            .Length => out.push((move s2, number(e.1, "u64"), first.clone()))
+            .Pop => { let v = fresh(mut cx, mut s2, tag, "")?; out.push((move s2, move v, sized(first.kind, e.1))) }
+            .Push | .Cut | .Append => out.push((move s2, nothing(), sized(first.kind, e.1)))
+            _ => out.push((move s2, sized(kind, e.1), first.clone()))
+        }
+    }
+    out
+}
+
+/// A whole number keeps its low bits; what a float gives is unknown.
+priv fn cast(v: Val, to: str, mut cx: Cx, st: State, at: u32) -> (State, Val) fails { Unsupported } {
+    if to == "f64" || to == "f32" {
+        if !is_num(v) && !is_float(v) { fail no(at, "this conversion is not modelled") }
+        return (st.clone(), Val { kind: to.clone() })
+    }
+    let top = ceil(to) ?? fail no(at, "a conversion to $to is not modelled")
+    if is_float(v) { let s = st.clone(); let r = fresh(mut cx, mut s, to, "")?; return (move s, move r) }
+    if !is_num(v) { fail no(at, "this conversion is not modelled") }
+    if v.ty == to { return (st.clone(), v.clone()) }
+    let had = ceil(v.ty) ?? ""
+    let from_half = shift_of(v.ty)
+    let to_half = shift_of(to)
+    if had.len() < top.len() {
+        if from_half.is_empty() { return (st.clone(), number(if to_half.is_empty() { v.num.clone() } else { "($to_half + ${v.num})" }, to)) }
+        if !to_half.is_empty() { return (st.clone(), number("((${v.num} + $to_half) - $from_half)", to)) }
+    }
+    // Stored numbers are `half` too high. 2^64 is a whole number of turns for every type and more than any half.
+    let up = "0"
+    if from_half == "128" { up = "18446744073709551488" }
+    if from_half == "32768" { up = "18446744073709518848" }
+    if from_half == "2147483648" { up = "18446744071562067968" }
+    if from_half == "9223372036854775808" { up = "9223372036854775808" }
+    let s = st.clone()
+    // The number of turns can be far more than `to` holds.
+    let q = derived(mut cx, mut s, "u64")
+    let r = derived(mut cx, mut s, to)
+    s.hyps.push(same("(${v.num} + ($up + ${if to_half.is_empty() { "0" } else { to_half }}))", "(($top + 1) * ${q.num}) + ${r.num}"))
+    (move s, move r)
+}

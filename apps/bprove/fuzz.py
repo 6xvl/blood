@@ -1,22 +1,26 @@
 #!/usr/bin/env python3
-"""Hunts for soundness bugs in bprove. On Linux, with blood on PATH, ANTT_HOME set, and BPROVE naming the built prover:
+"""Hunts for soundness bugs in bprove. On Linux or Windows, with blood on PATH, ANTT_HOME set, and BPROVE naming the built prover:
 
     python3 apps/bprove/fuzz.py PROGRAMS SEED FUNCTIONS_PER_FILE [WORK_FOLDER]
     python3 apps/bprove/fuzz.py --selftest [WORK_FOLDER]     the detector must catch a lying prover
 
 Each program is one file of random Blood functions with contracts. The contracts come from running the
 function in a small Python interpreter, but only native runs decide whether a verdict is wrong.
-Options: --jobs N (default 3), --only N runs just program N of the seed,
+Options: --jobs N processes at once (default 3), --only N runs just program N of the seed,
 --preflight stops after the checks that come before every run and need no prover.
 Exit status: 0 clean (no wrong verdict, no lost program, something PROVED was run natively), 1 a wrong
 verdict, 2 not clean for another reason, which the last lines name.
 """
-import argparse, collections, copy, hashlib, itertools, math, multiprocessing, os, random, re, shutil, signal, subprocess, sys, threading, time, traceback
+import argparse, collections, copy, hashlib, io, itertools, math, multiprocessing, os, random, re, shutil, signal, subprocess, sys, threading, time, traceback
 from concurrent.futures import ThreadPoolExecutor
 
 # The interpreter follows recursive functions some hundred calls deep.
 sys.setrecursionlimit(20000)
 threading.stack_size(64 << 20)
+# A bug report shows sources, and those hold characters that a Windows code page lacks.
+sys.stdout.reconfigure(encoding="utf8")
+WINDOWS = os.name == "nt"
+EXE = ".exe" if WINDOWS else ""
 HERE = os.path.dirname(os.path.abspath(__file__))
 BLOOD = shutil.which("blood") or os.path.expanduser("~/.blood/bin/blood")
 INTS = {s + str(b): (b, s == "i") for s in "ui" for b in (8, 16, 32, 64)}
@@ -24,7 +28,9 @@ CASES = "ABC"
 EXHAUSTIVE = 70000      # try every input when there are at most this many
 SAMPLES = 20000         # else this many
 FUEL = 6000             # interpreter steps before a call counts as endless
-PROVE_SECS = 200        # for a file; one function alone gets half
+PROVE_SECS = 200        # for a run with one program; one function alone gets half
+BATCH = 20              # programs in one run of the prover
+BATCH_SECS = 15         # more time for each further one
 NATIVE_SECS = 60
 SHRINK_SECS = 240
 
@@ -34,6 +40,11 @@ STRUCTS = {"S": [("x", "u8"), ("y", "u8")], "T": [("s", "S"), ("n", "i16"), ("b"
 SIZES = {"arr:u8": 3, "arr:i8": 4}
 
 
+def open(path, mode="r"):
+    """Text is UTF-8 with plain line ends on every system."""
+    return io.open(path, mode) if "b" in mode else io.open(path, mode, encoding="utf8", newline="\n")
+
+
 def listed(ty): return ty.startswith(("vec:", "arr:"))
 
 
@@ -41,7 +52,7 @@ ENUMS = {"F": [("Nil", []), ("Num", [("n", "u8")]), ("Two", [("a", "u8"), ("b", 
 TEXTS = [(r"", ""), (r"a", "a"), (r"ab c", "ab c"), (r"$$", "$"), (r"a$$b", "a$b"), (r"$$$$", "$$"), (r"a\n", "a\n"), (r"\"q\"", '"q"'),
          (r"\\", "\\"), (r"\tx", "\tx"), ("\u00e9", "\u00e9"), ("\u20ac5", "\u20ac5"), ("\U0001f600", "\U0001f600"), (r"\u{e9}z", "\u00e9z")]
 WIDE = "\u00e9\u20ac\U0001f600"      # characters of 2, 3 and 4 bytes, sent to native code as 200, 201, 202
-FEATURES = ["struct", "fields", "str", "f64", "rec", "chain", "wrap", "mut", "array", "tuple", "typed"]
+FEATURES = ["struct", "fields", "str", "f64", "rec", "chain", "wrap", "mut", "array", "tuple", "typed", "hard", "where"]
 FLOATS = [0.0, -0.0, 1.0, -1.0, 0.5, 2.0**200, -(2.0**200), float("inf"), float("-inf"), float("nan")]
 
 
@@ -151,7 +162,7 @@ class Interp:
     def called(self, fn, args):
         self.after = {}
         env = [dict(zip([p for p, _ in fn.params], args))]
-        for c in fn.reqs:
+        for c in fn.needs():
             if not self.ex(c, env): raise Trap("requires")
         self.wraps = fn.wrap
         try:
@@ -181,6 +192,8 @@ class Interp:
     def ex(self, e, env):
         k = e[0]
         if k == "lit": return e[2]
+        if k == "const": return KNOWN[e[1], e[2]]
+        if k == "hard": return self.ex(e[3], env)
         if k == "var":
             for d in reversed(env):
                 if e[1] in d: return d[e[1]]
@@ -256,7 +269,8 @@ class Interp:
             except Failed:
                 v = None
             else:
-                if e[1][0] == "call" and not e[1][3].startswith("opt:"): return v
+                # `??` after a call that can fail gives what the call gives, also when that is an Option.
+                if e[1][0] == "call" and next(f for f in self.fns if f.name == e[1][1]).fails: return v
             return self.ex(e[2], env) if v is None else v[0]
         if k == "try": return self.ex(e[1], env)
         if k == "call":
@@ -393,12 +407,14 @@ def tyname(ty):
 
 def atom(e):
     s = show(e)
-    return s if e[0] in ("var", "conv", "len", "idx", "call", "issome", "enum", "none", "some", "blk", "text", "clone", "empty", "has", "byte", "field", "items") or (e[0] == "lit" and not s.startswith("-")) else f"({s})"
+    return s if e[0] in ("var", "conv", "len", "idx", "call", "issome", "enum", "none", "some", "blk", "text", "clone", "empty", "has", "byte", "field", "items", "const", "hard") or (e[0] == "lit" and not s.startswith("-")) else f"({s})"
 
 
 def show(e):
     k = e[0]
     if k == "lit": return ("true" if e[2] else "false") if e[1] == "bool" else str(e[2]) + (e[1] if len(e) > 3 else "")
+    if k == "const": return f"Z_{e[1]}_{e[2]}"
+    if k == "hard": return f"z_call_{e[2]}({show(e[3])}, |q: {e[2]}| q)" if e[1] == "call" else f"z_early_{e[2]}({show(e[3])})"
     if k == "lend": return "mut " + ".".join([e[1]] + [n for n, _ in e[2]])
     if k == "mv": return "move " + show(e[1])
     if k == "items": return "[" + ", ".join(map(show, e[2])) + "]"
@@ -484,9 +500,15 @@ class Fn:
         self.reqs, self.enss, self.body, self.tail, self.text = list(reqs), list(enss), list(body), tail, text
         self.loops, self.calls, self.recursive = False, set(), False
         self.modes, self.wrap = {}, False
+        self.where = {}      # the limits of a parameter that is written with a refined type
 
+    def needs(self):
+        """All that an input must meet: the limits of its types, then `requires`."""
+        return [("cmp", op, ("var", p), ("lit", dict(self.params)[p], v)) for p, w in self.where.items() for op, v in zip((">=", "<="), w)] + self.reqs
+
+    def limited(self, p, t): return f"Lim_{t}_{self.where[p][0]}_{self.where[p][1]}".replace("-", "m")
     def clause(self, c): return c if isinstance(c, str) else show(c)
-    def heads(self, modes=False): return ", ".join((self.modes[p] + " " if modes and p in self.modes else "") + f"{p}: {tyname(t)}" for p, t in self.params)
+    def heads(self, modes=False): return ", ".join((self.modes[p] + " " if modes and p in self.modes else "") + f"{p}: {self.limited(p, t) if modes and p in self.where else tyname(t)}" for p, t in self.params)
     def lasting(self): return [q for q in self.params if self.modes.get(q[0]) != "move"]
 
     def source(self):
@@ -499,6 +521,32 @@ class Fn:
 DECLS = "@derive(Copy, Eq)\nenum E { A, B, C }\nstruct Oops { code: u8 }\n"
 for _n, _fs in [q for q in STRUCTS.items() if q[0][0] != "("]: DECLS += f"@derive(Copy, Eq)\nstruct {_n} {{ " + ", ".join(f"{f}: {t}" for f, t in _fs) + " }\n"
 for _n, _vs in ENUMS.items(): DECLS += f"@derive(Copy, Eq)\nenum {_n} {{ " + ", ".join(v + (" { " + ", ".join(f"{f}: {t}" for f, t in fs) + " }" if fs else "") for v, fs in _vs) + " }\n"
+
+
+def hard_parts():
+    """Constants of every number type, some of which bprove can't follow, and calls that it can't follow either.
+
+    Giving up on one of these must not lose a path of the code around it: that has made false contracts PROVED."""
+    text = "".join(f"struct Z{i} {{ v: {'u64' if i == 0 else f'Z{i - 1}'} }}\n" for i in range(11))
+    text += "fn z_deep() -> Z10 ensures { r => true } { " + "".join(f"Z{i} {{ v: " for i in reversed(range(11))) + "1" + " }" * 11 + " }\n"
+    known = {}
+    for ty in INTS:
+        text += f"fn z_call_{ty}(x: {ty}, f: {ty} -> {ty}) -> {ty} {{ f(x) }}\n"
+        text += f"fn z_early_{ty}(x: {ty}) -> {ty} {{ if x < 3 {{ return x }}\n    let _ = z_deep()\n    x }}\n"
+        for i, (v, body) in enumerate([(7, "7"), (5, "{ let k: i64 = 7\n    match k { 0 => 1, 1 => 2, _ => 5, } }"), (3, "{ let _ = z_deep()\n    3 }"), (4, f"z_call_{ty}(3, |q: {ty}| q + 1)"),
+                                       (6, f"{{ let s: {ty} = 0\n    for i in 0..4u64 {{ if i == 0 {{ continue }}\n    s += i.to_{ty}() }}\n    s }}" if ty != "u64" else "{ let s: u64 = 0\n    for i in 0..4u64 { s += i }\n    s }")]):
+            text += f"const Z_{ty}_{i}: {ty} = {body}\n"
+            known[ty, i] = v
+    return text, known
+
+
+HARD_TEXT, KNOWN = hard_parts()
+
+
+def decls(fns):
+    """What the functions `fns` lean on."""
+    limits = {f.limited(p, t): (t, *f.where[p]) for f in fns for p, t in f.params if p in f.where}
+    return DECLS + "".join(f"type {n} = {t} where self >= {lo} && self <= {hi}\n" for n, (t, lo, hi) in limits.items()) + HARD_TEXT * any(re.search(r"\bZ_|\bz_(call|early)_", f.source()) for f in fns)
 
 
 def walk(x):
@@ -520,6 +568,10 @@ def features(fn):
     out = [n for n, m in marks.items() if re.search(m, code)]
     if re.search(r'"[^"\n]*(\$\$|\\|[^\x00-\x7f])', text): out.append("literal with $$, an escape or non-ASCII")
     if fn.recursive: out.append("recursion")
+    if fn.where: out.append("refined parameter")
+    if re.search(r"\bZ_\w+_[1-4]\b", code): out.append("constant with a body")
+    if "z_call_" in code or "z_early_" in code: out.append("code that is not followed")
+    if any(re.search(r"\bZ_|\bz_", c) for c in map(fn.clause, fn.reqs)): out.append("constant in requires")
     marks = {"@overflow(wrap)": r"@overflow", "mut parameter": r"[(,] ?mut \w+: ", "move parameter": r"[(,] ?move \w+: ", "mut argument": r"[(,] ?mut [\w.]+[,)]",
              "array": r"\[[ui]\d+; \d\]", "tuple": r"\((u8, i8|bool, u64)\)", "typed literal": r"\b\d+[ui](8|16|32|64)\b"}
     out += [n for n, m in marks.items() if re.search(m, code)]
@@ -530,10 +582,17 @@ def features(fn):
 
 # ---------------------------------------------------------------- random functions
 
+def nought(e):
+    """Whether `e` is made of numbers alone and is 0: Blood refuses to divide by that, and accepts any other 0."""
+    def plain(e): return e[0] == "lit" or e[0] == "bin" and plain(e[2]) and plain(e[3])
+    try: return plain(e) and Interp([]).ex(e, [{}]) == 0
+    except Trap: return False
+
+
 class Gen:
     def __init__(self, rng, early=0.25, feats=None):
         """`early` is how often a loop body gets an extra `break` or `continue`; `feats` picks from FEATURES."""
-        self.feats = [feats] if feats else rng.sample(FEATURES, rng.choice([0, 1, 1, 2, 2, 3]))
+        self.feats = [feats] if feats else rng.sample(FEATURES[:-2], rng.choice([0, 1, 1, 2, 2, 3]))
         self.r, self.fns, self.count, self.early, self.now, self.ruling = rng, [], 0, early, None, False
 
     def name(self, p):
@@ -576,7 +635,7 @@ class Gen:
 
     def total(self, f):
         """Whether Blood can see that `f` always returns, as it wants for anything a contract calls."""
-        return not (f.loops or f.fails or f.modes or re.search(r"assert |push|contains|clone|\"|\bwhile\b", f.source())) and all(self.total(g) for g in self.fns if g.name in f.calls)
+        return not (f.loops or f.fails or f.modes or re.search(r"assert |push|contains|clone|\"|\bwhile\b|\bz_call_", f.source())) and all(self.total(g) for g in self.fns if g.name in f.calls)
 
     def simple(self, ty):
         """A value of any type that names nothing."""
@@ -636,8 +695,14 @@ class Gen:
             self.vars = was
         return arms, last()
 
+    def hard(self, ty, d):
+        """A constant, or `x` through code that bprove can't follow. Contracts only get constants."""
+        if self.ruling or self.p(0.6): return ("const", ty, self.r.randrange(5))
+        return ("hard", self.r.choice(["call", "early"]), ty, self.ex(ty, d - 1))
+
     def ex(self, ty, d):
         r = self.r
+        if ty in INTS and "hard" in self.feats and self.p(0.12): return self.hard(ty, d)
         if ty.startswith("vec:"): return ("clone", r.choice(self.of(ty)))
         if ty in STRUCTS or ty in ENUMS or ty in SIZES or ty in ("str", "f64"):
             vs = [("clone", v) if ty == "str" else v for v in self.of(ty)]
@@ -686,6 +751,7 @@ class Gen:
                 ("ife", ("cmp", r.choice(["<", ">"]), x, y), x, y)])
         if k == "div":
             y = self.lit(ty, True) if self.p(0.75) else self.ex(ty, d - 1)
+            if nought(y): y = ("lit", ty, 1)
             return ("bin", r.choice("/%"), x if self.p(0.6) else self.arithy(ty, d - 1), y, ty)
         if k == "bit": return ("bin", r.choice("&|^"), x, self.ex(ty, d - 1), ty)
         if k == "shift":
@@ -787,6 +853,8 @@ class Gen:
             else:
                 e = self.ex(t, min(d - 1, 1))
                 args.append(("mv", ("clone", e) if e[0] == "var" and t == "str" else e) if mode else e)
+        # Blood takes no new `.Some(..)` or `.Num(..)` in a contract.
+        if self.ruling and any(q[0] == "some" or q[0] == "make" and q[3] for a in args for q in walk(a)): return None
         # A view of a list or text can't be passed next to a `mut` of the same variable; numbers are copied.
         big = {n for n, t, _ in self.vars if t not in INTS and t != "bool"}
         if any(q[0] == "var" and q[1] in lent & big for a in args for q in walk(a)) or len([q for a in args for q in walk(a) if q[0] == "lend"]) != len(lent): return None
@@ -798,6 +866,11 @@ class Gen:
 
     def cond(self, d):
         r = self.r
+        ints = [t for _, t, _ in self.vars if t in INTS]
+        if "hard" in self.feats and ints and self.p(0.2):
+            # Several ways through one clause, one of them past something that can't be followed.
+            t = r.choice(ints)
+            return (r.choice(["or", "or", "and"]), ("cmp", r.choice(["<", ">", ">="]), self.typed(t), self.lit(t)), ("cmp", r.choice([">", "<", "!="]), self.hard(t, 0), self.lit(t)))
         if d > 0 and self.p(0.3):
             return (r.choice(["and", "or"]), self.cond(d - 1), self.cond(d - 1))
         pool = self.of("bool") + [("not", b) for b in self.of("bool")]
@@ -1193,7 +1266,7 @@ class Gen:
             if q[0] == "let": tys[q[1]] = q[2]
             if q[0] == "for": tys[q[2]] = q[3]
         # A name declared twice may have two types.
-        lets = [n for n, _ in fn.params] + [q[1] for q in walk_stmts(fn.body) if q[0] == "let"]
+        lets = [n for n, _ in fn.params] + [q[1] for q in walk_stmts(fn.body) if q[0] == "let"] + [n for q in walk_stmts(fn.body) if q[0] == "untie" for n in q[1]]
         names = [n for n in tys if lets.count(n) < 2 and all(n in e for e in envs)]
         strong, weak = [], []
         i = s[2] if s[0] == "for" else None
@@ -1346,18 +1419,38 @@ LOST = Fn("f3", [("a", "i16")], "i16", body=[
 # (seed, program, functions, early): always generated and compiled by the preflight. With `early` at 1 every
 # loop has an early exit, which is where that program went wrong.
 REGRESSIONS = [(6160, 18, 12, 0.25, None), (8448, 55, 12, 0.25, None), (8448, 58, 12, 0.25, None)] + [(1234, n, 8, 0.25, None) for n in (29, 33, 114, 138, 221)] + [(2026, n, 4, 0.25, None) for n in (22, 225, 242)] + [(2026, n, 4, 1.0, None) for n in range(22, 42)]
+OLD = {seed for seed, *_ in REGRESSIONS}
+# Kept with the later features, so not in OLD. Blood refused both: a division by a plain 0, and a contract that calls
+# a function with a closure in it.
+REGRESSIONS += [(31001, 96, 14, 0.25, None), (31004, 80, 14, 0.25, None)]
 # Eight programs for each later feature, and what they must contain: a feature that is no longer generated is a bug.
 REGRESSIONS += [(77, n, 4, 0.25, f) for f in FEATURES for n in range(24 if f in ("mut", "chain") else 8)]
 CONTAINS = {"struct": ["struct", "struct `..` update", "struct field write"], "fields": ["enum with fields", "let .. else"],
             "str": ["str", "literal with $$, an escape or non-ASCII"], "f64": ["f64"], "rec": ["recursion"], "chain": ["else if", "is with a name"],
             "wrap": ["@overflow(wrap)"], "mut": ["mut parameter", "move parameter", "mut argument", "mut argument in a loop", "mut argument, failing call"],
-            "array": ["array"], "tuple": ["tuple"], "typed": ["typed literal"]}
+            "array": ["array"], "tuple": ["tuple"], "typed": ["typed literal"], "hard": ["constant with a body", "code that is not followed", "constant in requires"], "where": ["refined parameter"]}
+
+
+def limit(fns, r, often):
+    """Write some parameters with a refined type. Only of functions that nothing calls, so no call has to make such a value."""
+    called = set().union(*(f.calls for f in fns)) if fns else set()
+    for f in fns:
+        for p, t in f.params:
+            if t not in INTS or p in f.modes or f.recursive or f.name in called or r.random() >= often: continue
+            # Such a value counts as its base type only as an operand, so any other use of the parameter would not compile.
+            op = r"(?:[-+*/%&|^]|<<|>>|[<>]=?|[=!]=)"
+            if re.search(rf"\b{p}\b", re.sub(rf" {op} {p}\b|\b{p} {op} |\b{p}\.to_", " ", f.source().split("\n", 1 + f.wrap)[-1])): continue
+            lo, hi = lims(t)
+            f.where[p] = r.choice([(lo, r.choice([1, 9, 50, 100, hi // 2, hi - 1])), (r.choice([1, 3, 100, hi // 2]), hi), (5, 9), (max(lo, -5), 5), (max(lo, -100), 0)])
 
 
 def generate(seed, n, count, early=0.25, feats=None):
     gen = Gen(random.Random(f"{seed}/{n}"), early, feats)
+    # Drawn apart from the rest, so that the seeds in REGRESSIONS still make the programs they were kept for.
+    if not feats and seed not in OLD and random.Random(f"{seed}/{n}/hard").random() < 0.35: gen.feats.append("hard")
     try:
         for i in range(count): gen.function(f"f{i}")
+        limit(gen.fns, random.Random(f"{seed}/{n}/where"), 1 if feats == "where" else 0 if feats or seed in OLD else 0.3)
         return gen.fns
     except Exception as e:
         e.fns = gen.fns + [gen.now] * (gen.now is not None)
@@ -1473,7 +1566,7 @@ def inputs(fn, r, n, exhaustive=True):
     for t in tys: size *= domain(t)
     if exhaustive and size <= EXHAUSTIVE: return list(itertools.product(*map(every, tys)))
     # Numbers written in the function are where its behaviour changes.
-    near = [int(v) for v in re.findall(r"(?<![\w.])-?\d+", fn.source())] + [0]
+    near = [int(v) for v in re.findall(r"(?<![\w.])-?\d+", fn.source())] + [0] + [v for w in fn.where.values() for v in w]
     seen, out = set(), []
     for _ in range(n):
         x = tuple(one_value(t, r, near) for t in tys)
@@ -1600,14 +1693,14 @@ def glue(fn):
     names = [n for n, _ in fn.params]
     args = ", ".join("z_" + n for n in names)
     both = lambda cs: " && ".join(f"({fn.clause(c)})" for c in cs) or "true"
-    out = f"fn zq_{fn.name}({fn.heads()}) -> bool {{ {both(fn.reqs)} }}\n"
+    out = f"fn zq_{fn.name}({fn.heads()}) -> bool {{ {both(fn.needs())} }}\n"
     out += f"fn ze_{fn.name}({fn.heads()}, r: {tyname(fn.ret)}) -> bool {{ {both(fn.enss)} }}\n"
     out += f"fn zd_{fn.name}(mut c: ZCur, n: u64) needs {{ std.sys.Stdio }} fails {{ std.sys.IoError }} {{\n    for _ in 0..n {{\n"
     for n, t in fn.params:
         if t.startswith("opt:"): out += f"        let z_{n}: {tyname(t)} = if z_num(mut c) == 1 {{ .Some({read(t[4:])}) }} else {{ .None }}\n"
         elif t.startswith("vec:"): out += f"        let z_{n}: {tyname(t)} = []\n        let m_{n} = z_num(mut c)\n        for _ in 0..m_{n} {{ z_{n}.push({read(t[4:])}) }}\n"
         else: out += f"        let z_{n}: {tyname(t)} = {read(t)}\n"
-    given = ", ".join({"mut": f"mut z_{n}", "move": f"move z_{n}.clone()"}.get(fn.modes.get(n), "z_" + n) for n in names)
+    given = ", ".join({"mut": f"mut z_{n}", "move": f"move z_{n}.clone()"}.get(fn.modes.get(n), f"{fn.limited(n, dict(fn.params)[n])}(z_{n})" if n in fn.where else "z_" + n) for n in names)
     more = "".join(f"let z_t{n}: str = {written(t, 'z_' + n)}\n        z_t.push(\";\")\n        z_t.push(z_t{n})\n        " for n, t in fn.params if fn.modes.get(n) == "mut")
     use = f'let z_t: str = {written(fn.ret, "r")}\n        {more}z_out("=${{z_t}}")?\n        z_out(if ze_{fn.name}({args}, r) {{ "+" }} else {{ "-" }})?'
     out += f'        z_out("\\n?")?\n        if !zq_{fn.name}({args}) {{ continue }}\n        z_out("R")?\n'
@@ -1618,25 +1711,40 @@ def glue(fn):
 
 def native_text(fns, space="gen"):
     """The whole program and, per function, the last line that belongs to it."""
-    text, ends = f"namespace {space}\n" + DECLS, []
+    text, ends = f"namespace {space}\n" + decls(fns), []
     for f in fns:
         text += f.source() + glue(f)
         ends.append((text.count("\n"), f))
-    text += CURSOR + "pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed } {\n"
-    text += "    let a = std.os.args()\n    let c = ZCur { src: std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?, pos: 0 }\n    let n = z_num(mut c)\n"
-    for f in fns: text += f'    if a[0] == "{f.name}" {{ zd_{f.name}(mut c, n)? }}\n'
-    return text + '    z_out("\\n.")?\n    0\n}\n', ends
+    text += CURSOR + "pub fn run(name: str) needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {\n"
+    text += "    let c = ZCur { src: std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?, pos: 0 }\n    let n = z_num(mut c)\n"
+    for f in fns: text += f'    if name == "{f.name}" {{ zd_{f.name}(mut c, n)? }}\n'
+    return text + '    z_out("\\n.")?\n}\n', ends
 
 
 LIVE = set()
 
 
-def stop(*_):
-    """Leave no child behind: an orphaned prover would keep its folder locked."""
-    for p in list(LIVE):
+def end(p):
+    """Kill `p` and all that it started."""
+    if WINDOWS: subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
+    else:
         try: os.killpg(p.pid, signal.SIGKILL)
         except ProcessLookupError: pass
+
+
+def stop(*_):
+    """Leave no child behind: an orphaned prover would keep its folder locked."""
+    for p in list(LIVE): end(p)
     os._exit(2)
+
+
+def wiped(folder):
+    """Remove `folder`. Windows holds on to a file for a moment after its last user has ended."""
+    for _ in range(50):
+        shutil.rmtree(folder, ignore_errors=True)
+        if not os.path.exists(folder): return
+        time.sleep(0.1)
+    give_up(f"{folder} can't be removed")
 
 
 def command(args, secs, data=None, env=None, cwd=None):
@@ -1647,30 +1755,35 @@ def command(args, secs, data=None, env=None, cwd=None):
         out, err = p.communicate(data, secs)
         code = p.returncode
     except subprocess.TimeoutExpired:
-        os.killpg(p.pid, signal.SIGKILL)
+        end(p)
         out, err = p.communicate()
         code = None
     finally:
         LIVE.discard(p)
-    return code, out.decode("utf8", "replace"), err.decode("utf8", "replace")
+    return code, *(b.decode("utf8", "replace").replace("\r\n", "\n") for b in (out, err))
 
 
-def build(folder, fns):
-    """(binary or None, what the compiler said, functions it blames)."""
-    shutil.rmtree(folder, ignore_errors=True)
+def build(folder, programs):
+    """One binary for all `programs`. For each: (how to start it or None, what the compiler said, functions it blames)."""
+    wiped(folder)
     os.makedirs(folder)
-    text, ends = native_text(fns)
+    places = []
+    for i, fns in enumerate(programs):
+        text, ends = native_text(fns, f"gen{i}")
+        places.append(ends)
+        with open(f"{folder}/gen{i}.blood", "w") as f: f.write(text)
     with open(f"{folder}/package.blood", "w") as f: f.write('Package {\n    name: "gen"\n}\n')
-    with open(f"{folder}/gen.blood", "w") as f: f.write(text)
-    code, out, err = command([BLOOD, "build", "gen.main", "-o", "./gen.bin"], 180, cwd=folder)
+    with open(f"{folder}/top.blood", "w") as f:
+        f.write("namespace top\npub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed } {\n    let a = std.os.args()\n")
+        f.write("".join(f'    if a[0] == "gen{i}" {{ gen{i}.run(a[1])? }}\n' for i in range(len(programs))) + "    0\n}\n")
+    code, out, err = command([BLOOD, "build", "top.main", "-o", f"./gen.bin{EXE}"], 180 + BATCH_SECS * (len(programs) - 1), cwd=folder)
     said = out + err
-    if code == 0 and os.path.exists(f"{folder}/gen.bin"): return f"{folder}/gen.bin", said, []
-    blamed = []
-    for m in re.finditer(r"at gen\.blood:(\d+):|--> gen\.blood:(\d+):", said):
-        line = int(m[1] or m[2])
-        f = next((f for end, f in ends if line <= end), None)
-        if f and f not in blamed: blamed.append(f)
-    return None, said, blamed
+    if code == 0 and os.path.exists(f"{folder}/gen.bin{EXE}"): return [((f"{folder}/gen.bin{EXE}", f"gen{i}"), said, []) for i in range(len(programs))]
+    blamed = [[] for _ in programs]
+    for m in re.finditer(r"(?:at|-->) gen(\d+)\.blood:(\d+):", said):
+        f = next((f for end, f in places[int(m[1])] if int(m[2]) <= end), None)
+        if f and f not in blamed[int(m[1])]: blamed[int(m[1])].append(f)
+    return [(None, said, b) for b in blamed]
 
 
 def native(binary, fn, xs, stop=12, secs=NATIVE_SECS):
@@ -1681,7 +1794,7 @@ def native(binary, fn, xs, stop=12, secs=NATIVE_SECS):
     out, at, wrong, restarts, deadline = [], 0, 0, 0, time.time() + secs
     while at < len(xs) and wrong < stop and restarts < 60:
         data = (f"{len(xs) - at}\n" + "\n".join([encode(fn, x) for x in xs[at:]]) + "\n").encode()
-        code, text, err = command([binary, fn.name], max(5, deadline - time.time()), data)
+        code, text, err = command([*binary, fn.name], max(5, deadline - time.time()), data)
         recs = text.split("\n")[1:]
         done = bool(recs) and recs[-1] == "."
         if done: recs.pop()
@@ -1697,7 +1810,7 @@ def native(binary, fn, xs, stop=12, secs=NATIVE_SECS):
                 if code is None:
                     if len(recs) > 1 or at < len(xs) - 1:
                         # Slow, or stuck on this one input? Ask again with only that one.
-                        code1, _, _ = command([binary, fn.name], min(10, secs), f"1\n{encode(fn, xs[at + k])}\n".encode())
+                        code1, _, _ = command([*binary, fn.name], min(10, secs), f"1\n{encode(fn, xs[at + k])}\n".encode())
                         if code1 is not None: return out
                     rec = ("hang", "does not return")
                 elif r == "?": rec = ("skip", "requires traps")
@@ -1743,30 +1856,51 @@ def pin(args):
     tool = os.environ.get("BPROVE") or shutil.which("bprove") or give_up("set BPROVE to the built prover")
     for _ in range(20):
         before = fingerprint(tool)
-        if before != "missing": shutil.copy(tool, f"{folder}/bprove")
-        if before == fingerprint(tool) == fingerprint(f"{folder}/bprove"): break
+        if before != "missing": shutil.copy(tool, f"{folder}/bprove{EXE}")
+        if before == fingerprint(tool) == fingerprint(f"{folder}/bprove{EXE}"): break
         time.sleep(1)
     else: give_up("the bprove binary is missing or keeps changing")
     os.environ["BPROVE_CHECKED"] = "1"  # every program has been through `blood check` by then
-    args.pinned = f"{folder}/bprove"
+    args.pinned = f"{folder}/bprove{EXE}"
     return before
 
 
-def prove(prover, path, fns, work, secs=PROVE_SECS):
-    """({name: (verdict, details)}, "" or why verdicts are missing)."""
-    with open(path, "w") as f: f.write("namespace gen\n" + DECLS + "".join(f.source() for f in fns))
+SPOILED = []  # why a run of several programs gave no answer for one that has an answer alone
+
+
+def prove(prover, folder, programs, work, secs=None):
+    """For each of `programs`, in one run: ({name: (verdict, details)}, "" or why verdicts are missing).
+
+    Starting bprove costs far more than one more program. When a run of several gives no full answer, the programs without one are
+    asked about one by one, so that none can hide or spoil another."""
+    # bprove reads whole packages, so each run gets one of its own, with a file and a namespace per program.
+    wiped(folder)
+    os.makedirs(folder)
+    with open(f"{folder}/package.blood", "w") as f: f.write('Package {\n    name: "gen"\n}\n')
+    for i, fns in enumerate(programs):
+        with open(f"{folder}/gen{i}.blood", "w") as f: f.write(f"namespace gen{i}\n" + decls(fns) + "".join(f.source() for f in fns))
     os.makedirs(work, exist_ok=True)
-    code, out, err = command([prover, path], secs, env=dict(os.environ, BPROVE_WORK=work), cwd=os.path.dirname(HERE))
-    got, name = {}, None
+    paths = [f"{folder}/gen{i}.blood" for i in range(len(programs))]
+    code, out, err = command([*[sys.executable] * prover.endswith(".py"), prover, *paths], (secs or PROVE_SECS) + min(BATCH_SECS, secs or BATCH_SECS) * (len(programs) - 1), env=dict(os.environ, BPROVE_WORK=work), cwd=os.path.dirname(HERE))
+    got, here, name = [{} for _ in programs], {}, None
     for line in out.split("\n"):
+        m = re.fullmatch(r"\S.*[/\\]gen(\d+)\.blood", line)
+        if m: here, name = got[int(m[1])], None
+        line = re.sub(r"\bgen\d+\.", "gen.", line)
         m = VERDICT.match(line)
         if m:
             name = m[2]
-            got[name] = (m[1], [m[3]])
-        elif name and line.startswith(" " * 15): got[name][1].append(line.strip())
-    if code is None: return got, "timeout"
-    if code not in (0, 1) or any(f.name not in got and (f.reqs or f.enss) for f in fns): return got, f"status {code}: {(out + err).strip()[-300:]}"
-    return got, ""
+            here[name] = (m[1], [m[3]])
+        elif name and line.startswith(" " * 15): here[name][1].append(line.strip())
+    bad = "timeout" if code is None else f"status {code}: {(out + err).strip()[-300:]}" if code not in (0, 1) else ""
+    why = [bad or ("no verdict: " + (out + err).strip()[-300:] if any(f.name not in g and (f.reqs or f.enss) for f in fns) else "") for g, fns in zip(got, programs)]
+    if len(programs) > 1:
+        for i, w in enumerate(why):
+            if not w: continue
+            got[i], why[i] = prove(prover, folder, [programs[i]], work, secs)[0]
+            # Alone it's fine, so the run of several is what failed. Too little time is no fault of bprove.
+            if not why[i] and w != "timeout": SPOILED.append(w)
+    return list(zip(got, why))
 
 
 def printed_input(fn, line):
@@ -1826,7 +1960,7 @@ def judge(binary, fns, verdicts, rng, tally, interpret=True):
         if fn.name not in verdicts: continue
         verdict, details = verdicts[fn.name]
         for f in features(fn): tally[("feature", f, verdict)] += 1
-        endless = lambda g: g[1] == "hang" or g[1] == "crash" and any(f.recursive for f in closure(fn, fns)) and "status -" in g[2]
+        endless = lambda g: g[1] == "hang" or g[1] == "crash" and any(f.recursive for f in closure(fn, fns)) and ("status -" in g[2] or "(stack overflow)" in g[2])  # a signal on Linux, named on Windows
         if verdict in ("PROVED", "IF IT ENDS", "NO CHECKS"):
             if verdict == "IF IT ENDS" and interpret:
                 # Nothing is claimed about calls that never return: keep one of those, at the end.
@@ -1882,7 +2016,7 @@ def play(fns, fn, x):
     """What the interpreter says, in the words of `native`."""
     env = [dict(zip([p for p, _ in fn.params], x))]
     try:
-        for c in fn.reqs:
+        for c in fn.needs():
             if not Interp(fns).ex(c, env): return ("skip", "")
     except (Trap, Failed): return ("skip", "requires traps")
     it = Interp(fns)
@@ -1905,12 +2039,12 @@ def play(fns, fn, x):
 
 def still(bug, fns, prover, work, slot):
     """The bug again in `fns`, or None."""
-    binary, _, _ = build(f"{work}/shrink{slot}", fns)
+    binary, _, _ = build(f"{work}/shrink{slot}", [fns])[0]
     if not binary: return None
     xs = [bug.x] + (inputs(fns[-1], random.Random(1), 3000) if bug.kind == "SOUNDNESS BUG" else [])
     bad = [g for g in native(binary, fns[-1], xs) if g[1] in ("bad", "trap")]
     if not bad: return None
-    said, why = prove(prover, f"{work}/shrink{slot}/vc.blood", fns, f"{work}/w{slot}")
+    said, why = prove(prover, f"{work}/shrink{slot}/vc", [fns], f"{work}/shrink{slot}/w")[0]
     if why or said[fns[-1].name][0] != bug.verdict: return None
     i, kind, why = min(bad, key=lambda g: weight(xs[g[0]]))
     return Bug(bug.kind, fns[-1], fns, xs[i], {"bad": "`ensures` is false, result " + why}.get(kind, f"{kind}: {why}"), bug.verdict)
@@ -1953,8 +2087,8 @@ def save(bug, work, tag, original):
     folder = f"{work}/bugs/{tag}_{bug.fn.name}"
     os.makedirs(folder, exist_ok=True)
     said = f"{bug.kind}: bprove says {bug.verdict} for {bug.fn.name}\n  input: {pretty(bug.fn, bug.x)}\n  native: {bug.why}\n"
-    with open(f"{folder}/smallest.blood", "w") as f: f.write("namespace gen\n" + DECLS + "".join(g.source() for g in bug.fns))
-    with open(f"{folder}/original.blood", "w") as f: f.write("namespace gen\n" + DECLS + "".join(g.source() for g in original))
+    with open(f"{folder}/smallest.blood", "w") as f: f.write("namespace gen\n" + decls(bug.fns) + "".join(g.source() for g in bug.fns))
+    with open(f"{folder}/original.blood", "w") as f: f.write("namespace gen\n" + decls(original) + "".join(g.source() for g in original))
     with open(f"{folder}/report.txt", "w") as f: f.write(said + "\n" + "".join(g.source() for g in bug.fns))
     with SAVING: print(f"{said}  saved: {folder}\n" + "".join(g.source() for g in bug.fns), flush=True)
 
@@ -1964,7 +2098,7 @@ class Lost(Exception):
 
 
 def text_of(fns):
-    out = "namespace gen\n" + DECLS
+    out = "namespace gen\n" + decls(fns)
     for f in fns:
         try: out += f.source()
         except Exception as e: out += f"// {f.name} can't be printed ({e!r}): {f.body!r} {f.tail!r}\n"
@@ -1987,106 +2121,169 @@ def save_error(args, n, fns, e, seed=None, early=0.25, feats=None):
     return line
 
 
-def guarded(n, fns, args, slots):
-    """(tally, bugs, "" or why the program was lost)."""
-    tally, bugs = collections.Counter(), []
+class Program:
+    """One generated file on its way through `batch`; `lost` says why it wasn't judged."""
+
+    def __init__(self, n, fns):
+        self.n, self.original, self.fns = n, list(fns), list(fns)
+        self.tally, self.bugs, self.lost, self.binary, self.said = collections.Counter(), [], "", None, {}
+
+
+def guarded(step, p, args):
+    if p.lost: return
+    try: step(p, args)
+    except Exception as e: p.lost = save_error(args, p.n, p.fns, e, feats=args.feature)
+
+
+def compiled(ps, args):
+    """Build the programs together, without the functions Blood refuses."""
+    for p in ps: p.tally["functions generated"] += len(p.fns)
+    folder, todo = f"{args.work}/prog{ps[0].n}", list(ps)
+    while todo:
+        got = build(folder, [p.fns for p in todo])
+        if got[0][0]:
+            for p, (binary, _, _) in zip(todo, got): p.binary = binary
+            return
+        if not any(blamed for _, _, blamed in got):
+            if len(todo) > 1:
+                # Nobody is to blame by name: build them one by one, so that only the culprit is lost.
+                for p in todo:
+                    p.tally["functions generated"] -= len(p.fns)
+                    compiled([p], args)
+                return
+            def fail(p, args): raise Lost("the compile failed and no function is to blame: " + got[0][1][:2000])
+            return guarded(fail, todo[0], args)
+        for i, (p, (_, said, blamed)) in enumerate(zip(list(todo), got)):
+            if blamed: guarded(lambda p, args: without(p, args, said, blamed, i), p, args)
+        todo = [p for p in todo if not p.lost]
+
+
+def kept(fns, drop):
+    """`fns` without those named in `drop` and all that calls them."""
+    drop = set(drop)
+    while more := {f.name for f in fns if f.calls & drop} - drop: drop |= more
+    return [f for f in fns if f.name not in drop]
+
+
+def without(p, args, said, blamed, i):
+    """Leave out what Blood refused, and all that calls it."""
+    drop = {f.name for f in blamed}
+    for m in re.findall(rf"rejected (\w+)[^\n]*(?:\n[^\n]*)?\bgen{i}\.blood", said)[:1]: p.tally[f"compile error: {m}"] += len(drop)
+    os.makedirs(f"{args.work}/refused", exist_ok=True)
+    with open(f"{args.work}/refused/{args.seed}_{p.n}_{min(drop)}.txt", "w") as f: f.write(said + "\n" + "".join(b.source() for b in blamed))
+    left = kept(p.fns, drop)
+    if more := len(p.fns) - len(left) - len(drop): p.tally["functions dropped with a refused callee"] += more
+    p.fns = left
+    if not p.fns: raise Lost("Blood refused every function")
+
+
+def answered(p, args, said, why):
+    """Take in what the prover said about the whole program."""
+    fns = p.fns
+    if why == "timeout":
+        # One slow goal holds up the whole file: ask again about each function with only what it calls.
+        p.tally["files that timed out and were asked again by function"] += 1
+        for f, (alone, w) in zip(fns, prove(args.pinned, f"{args.work}/again", [closure(f, fns) for f in fns], f"{args.work}/wagain", PROVE_SECS / 2)):
+            if f.name in alone: said[f.name] = alone[f.name]
+            else: print(f"program {p.n}: {f.name} alone also gets no verdict ({w})", flush=True)
+            if w not in ("", "timeout"): why = w
+        if all(f.name in said or not (f.reqs or f.enss) for f in fns): why = ""
+    for f in fns: p.tally["verdict " + said[f.name][0] if f.name in said else "no contract and never called: bprove does not list it" if not f.reqs and not f.enss and not why else "no verdict: bprove " + ("timed out" if why == "timeout" else "failed")] += 1
+    if why:
+        keep = f"{args.work}/noverdict"
+        os.makedirs(keep, exist_ok=True)
+        with open(f"{keep}/{args.seed}_{p.n}.blood", "w") as f: f.write(text_of(fns))
+        print(f"program {p.n}: bprove gave no full answer ({why}); saved {keep}/{args.seed}_{p.n}.blood", flush=True)
+        if why != "timeout": raise Lost("bprove failed: " + why)
+    for f in fns:
+        if said.get(f.name, ("",))[0] == "UNSUPPORTED": p.tally["unsupported: " + re.sub(r"\b(f|t|i|k)\d+\b", "NAME", re.sub(r"^line \d+: ", "", said[f.name][1][-1]))] += 1
+    p.said = said
+
+
+def compared(p, f, alone, why, how, args):
+    """The verdict on `f` must not depend on what else was in the run."""
+    if why or f.name not in p.said or f.name not in alone:
+        p.tally[f"batched against {how}: not compared, no verdict"] += 1
+        return
+    p.tally[f"batched against {how}: compared"] += 1
+    if alone[f.name][0] == p.said[f.name][0]: return
+    keep = f"{args.work}/batching/{args.seed}_{p.n}_{f.name}"
+    os.makedirs(keep, exist_ok=True)
+    with open(f"{keep}/file.blood", "w") as g: g.write(text_of(p.fns))
+    with open(f"{keep}/alone.blood", "w") as g: g.write(text_of(closure(f, p.fns)))
+    what = f"program {p.n}: {f.name} is {p.said[f.name][0]} in its file but {alone[f.name][0]} {how}"
+    args.differ.append(what)
+    print(f"BATCHING BUG: {what}\n  saved: {keep}", flush=True)
+
+
+def judged(p, args):
+    for b in judge(p.binary, p.fns, p.said, random.Random(f"{args.seed}/{p.n}/inputs"), p.tally):
+        p.tally[b.kind] += 1
+        p.bugs.append(b)
+        if b.kind == "SOUNDNESS BUG": args.stop.set()
+        # Saved before shrinking too, so that nothing after this can lose it.
+        save(b, args.work, f"{args.seed}_{p.n}", p.original)
+        if len(p.bugs) <= 3: save(shrink(b, args.pinned, args.work, p.n), args.work, f"{args.seed}_{p.n}", p.original)
+
+
+def alone(singles, n, args):
+    """What bprove says about each of `singles` with only what it calls, and about two of them in a process of their own."""
+    # Folders of their own: a proof saved by the run on whole programs would hide a difference.
+    def ask(some): return prove(args.pinned, f"{args.work}/alone", [closure(f, fns) for _, f, fns in some], f"{args.work}/b", PROVE_SECS / 2)
+    out = [(p, f, *got, "alone") for (p, f, _), got in zip(singles, ask(singles))] if singles else []
+    for one in random.Random(f"{args.seed}/{n}/single").sample(singles, min(len(singles), 2)):
+        wiped(f"{args.work}/b")
+        out.append((*one[:2], *ask([one])[0], "a process of its own"))
+    return out
+
+
+def batch(ps, args, pool):
+    """Compile, prove and judge some programs, with one run of the prover for all of them."""
     low = disk_low()
     if low and not args.low: args.low.append(low)
-    if args.low: return collections.Counter({"programs not started: disk space": 1}), bugs, ""
-    if args.stop.is_set(): return collections.Counter({"programs not started after a soundness bug": 1}), bugs, ""
+    if args.low or args.stop.is_set():
+        for p in ps: p.tally["programs not started: disk space" if args.low else "programs not started after a soundness bug"] += 1
+        return
     try:
-        program(n, list(fns), args, slots, tally, bugs)
-        return tally, bugs, ""
-    except Exception as e:
-        return tally, bugs, save_error(args, n, fns, e, feats=args.feature)
-
-
-def program(n, fns, args, slots, tally, bugs):
-    """Compile, prove and judge one file."""
-    slot = slots.pop()
-    try:
-        rng = random.Random(f"{args.seed}/{n}/inputs")
-        tally["functions generated"] += len(fns)
-        original = list(fns)
-        folder = f"{args.work}/prog{slot}"
-        while fns:
-            binary, said, blamed = build(folder, fns)
-            if binary: break
-            drop = {f.name for f in blamed}
-            if not drop:
-                raise Lost("the compile failed and no function is to blame: " + said[:2000])
-            for m in re.findall(r"rejected (\w+)", said)[:1]: tally[f"compile error: {m}"] += len(drop)
-            os.makedirs(f"{args.work}/refused", exist_ok=True)
-            with open(f"{args.work}/refused/{args.seed}_{n}_{min(drop)}.txt", "w") as f: f.write(said + "\n" + "".join(b.source() for b in blamed))
-            while True:
-                more = {f.name for f in fns if f.calls & drop} - drop
-                if not more: break
-                tally["functions dropped with a refused callee"] += len(more)
-                drop |= more
-            fns = [f for f in fns if f.name not in drop]
-        if not fns: raise Lost("Blood refused every function")
-        began = time.time()
-        said, why = prove(args.pinned, f"{args.work}/vc{slot}.blood", fns, f"{args.work}/w{slot}")
-        TIMES.append((time.time() - began, n))
-        if why == "timeout":
-            # One slow goal holds up the whole file: ask again about each function with only what it calls.
-            tally["files that timed out and were asked again by function"] += 1
-            for f in fns:
-                alone, w = prove(args.pinned, f"{args.work}/alone{slot}.blood", closure(f, fns), f"{args.work}/w{slot}", PROVE_SECS / 2)
-                if f.name in alone: said[f.name] = alone[f.name]
-                else: print(f"program {n}: {f.name} alone also gets no verdict ({w})", flush=True)
-                if w not in ("", "timeout"): why = w
-            if all(f.name in said or not (f.reqs or f.enss) for f in fns): why = ""
-        for f in fns: tally["verdict " + said[f.name][0] if f.name in said else "no contract and never called: bprove does not list it" if not f.reqs and not f.enss and not why else "no verdict: bprove " + ("timed out" if why == "timeout" else "failed")] += 1
-        if why:
-            keep = f"{args.work}/noverdict"
-            os.makedirs(keep, exist_ok=True)
-            shutil.copy(f"{args.work}/vc{slot}.blood", f"{keep}/{args.seed}_{n}.blood")
-            print(f"program {n}: bprove gave no full answer ({why}); saved {keep}/{args.seed}_{n}.blood", flush=True)
-            if why != "timeout": raise Lost("bprove failed: " + why)
-        for f in fns:
-            if said.get(f.name, ("",))[0] == "UNSUPPORTED": tally["unsupported: " + re.sub(r"\b(f|t|i|k)\d+\b", "NAME", re.sub(r"^line \d+: ", "", said[f.name][1][-1]))] += 1
-        if n % args.alone == 0:
-            for f in fns:
-                # An empty folder: a proof saved by the batched run would hide a difference.
-                shutil.rmtree(f"{args.work}/b{slot}", ignore_errors=True)
-                alone, w = prove(args.pinned, f"{args.work}/alone{slot}.blood", closure(f, fns), f"{args.work}/b{slot}", PROVE_SECS / 2)
-                if not (f.reqs or f.enss): continue
-                if w or f.name not in said or f.name not in alone:
-                    tally["batched against alone: not compared, no verdict"] += 1
-                    continue
-                tally["batched against alone: compared"] += 1
-                if alone[f.name][0] != said[f.name][0]:
-                    keep = f"{args.work}/batching/{args.seed}_{n}_{f.name}"
-                    os.makedirs(keep, exist_ok=True)
-                    with open(f"{keep}/file.blood", "w") as g: g.write(text_of(fns))
-                    with open(f"{keep}/alone.blood", "w") as g: g.write(text_of(closure(f, fns)))
-                    what = f"program {n}: {f.name} is {said[f.name][0]} in its file but {alone[f.name][0]} alone"
-                    args.differ.append(what)
-                    print(f"BATCHING BUG: {what}\n  saved: {keep}", flush=True)
-        found = judge(binary, fns, said, rng, tally)
-        for b in found:
-            tally[b.kind] += 1
-            bugs.append(b)
-            if b.kind == "SOUNDNESS BUG": args.stop.set()
-            # Saved before shrinking too, so that nothing after this can lose it.
-            save(b, args.work, f"{args.seed}_{n}", original)
-            if len(bugs) <= 3: save(shrink(b, args.pinned, args.work, slot), args.work, f"{args.seed}_{n}", original)
+        with ThreadPoolExecutor(2 if args.jobs > 2 else 1) as provers:
+            def proofs(asked):
+                singles = [(p, f, fns) for p, fns in asked if p.n % args.alone == 0 for f in fns if f.reqs or f.enss]
+                return (provers.submit(prove, args.pinned, f"{args.work}/vc", [fns for _, fns in asked], f"{args.work}/w"), provers.submit(alone, singles, ps[0].n, args)) if asked else ()
+            # The proofs need not wait for the build: the preflight has said which functions Blood refuses.
+            guess = [(p, fns) for p in ps if (fns := kept(p.fns, args.refused.get(p.n, ())))]
+            began, running = time.time(), proofs(guess)
+            compiled(ps, args)
+            building = time.time() - began
+            there = [(p, p.fns) for p in ps if not p.lost]
+            if there != guess:
+                for r in running: r.exception()
+                running = proofs(there)
+            got, singles = [r.result() for r in running] or ((), ())
+        proving = time.time() - began
+        for (p, _), (said, why) in zip(there, got): guarded(lambda p, args: answered(p, args, said, why), p, args)
+        for p, f, *rest in singles:
+            if not p.lost: compared(p, f, *rest, args)
+        t = time.time()
+        list(pool.map(lambda p: guarded(judged, p, args), ps))
+        TIMES.append((building, proving, time.time() - t, ps[0].n))
     finally:
-        for d in ("prog", "shrink", "b"): shutil.rmtree(f"{args.work}/{d}{slot}", ignore_errors=True)
-        # The proofs of the last program are of no use to the next.
-        shutil.rmtree(f"{args.work}/w{slot}", ignore_errors=True)
-        slots.append(slot)
+        for d in [f"prog{p.n}" for p in ps] + [f"shrink{p.n}" for p in ps] + ["vc", "w", "again", "wagain", "alone", "b"]: shutil.rmtree(f"{args.work}/{d}", ignore_errors=True)
 
 
 # ---------------------------------------------------------------- does the detector work?
 
-LIAR = r"""#!/usr/bin/env bash
-for f in "$@"; do echo "$f"
-sed -n 's/^fn \([pg]_[a-z0-9_]*\)(.*/  PROVED       \1 (line 1): 1 checks/p; s/^fn \(i_[a-z0-9_]*\)(.*/  IMPOSSIBLE   \1 (line 1): no input meets its `requires`, so nothing is proved/p; s/^fn \(n_[a-z0-9_]*\)(.*/  NO CHECKS    \1 (line 1)/p' "$f"
-sed -n 's/^fn \(b_[a-z0-9_]*\)(.*/  BROKEN       \1 (line 1)\n               line 1: `+` does not overflow, when a = 255/p' "$f"
-done
-exit 1
+LIAR = r"""import re, sys, time
+sys.stdout.reconfigure(encoding="utf8", newline="\n")
+texts = [(p, open(p, encoding="utf8").read()) for p in sys.argv[1:]]
+if any("\nfn x_crash" in t for _, t in texts): sys.exit(3)
+if any("\nfn x_hang" in t for _, t in texts): time.sleep(60)
+SAY = {"p": "PROVED       {} (line 1): 1 checks", "i": "IMPOSSIBLE   {} (line 1): no input meets its `requires`, so nothing is proved", "n": "NO CHECKS    {} (line 1)",
+       "b": "BROKEN       {} (line 1)\n               line 1: `+` does not overflow, when a = 255"}
+SAY["g"], SAY["e"] = SAY["p"], "IF IT ENDS   {} (line 1): 1 checks proved, but it may never return"
+for p, t in texts:
+    print(p)
+    for name in re.findall(r"^fn ([pgiben]_[a-z0-9_]*)\(", t, re.M): print("  " + SAY[name[0]].format(name))
+sys.exit(1)
 """
 
 
@@ -2110,6 +2307,8 @@ def selftest(work, quick=False):
         F("g_rec", u, "u8", [], ["r <= 8"], "if a == 0 { 0 } else { g_rec(a / 2) + 1 }"),
         F("p_rec", u, "u8", [], ["r < 8"], "if a == 0 { 0 } else { p_rec(a / 2) + 1 }"),
         F("p_rec_forever", u, "u8", [], ["r == 0"], "if a != 77 { 0 } else { p_rec_forever(a) + 0 }"),
+        F("e_rec_forever", u, "u8", [], ["r == 0"], "if a != 77 { 0 } else { 100 - e_rec_forever(a) }"),
+        F("e_rec_wrong", u, "u8", [], ["r < 8"], "if a == 0 { 0 } else { e_rec_wrong(a / 2) + 1 }"),
         F("g_chain", [("a", "opt:u8"), ("b", "F")], "u8", [], ["r <= 5 || a.is_some()"], "if a is .Some(k1) && k1 > 5 { k1 } else if b is .Num(k2) && k2 < 5 { k2 } else { 5 }"),
         F("p_chain", [("a", "opt:u8"), ("b", "F")], "u8", [], ["r <= 5"], "if a is .Some(k1) && k1 < 5 { k1 } else if b is .Num(k2) && k2 < 7 { k2 } else { 5 }"),
         F("g_wrap", u, "u8", ["a > 200"], ["r == a - 200"], "a + 56"),
@@ -2143,22 +2342,31 @@ def selftest(work, quick=False):
         F("i_right", u, "u8", ["a > 5", "a < 3"], ["r == a"], "a"),
         F("i_wrong", u, "u8", ["a > 5", "a < 7"], ["r == a"], "a"),
     ]
-    if quick: fns = [f for f in fns if f.name in ("g_true", "p_off_by_one", "p_trap_at_top", "b_wrong", "i_wrong", "n_right", "n_wrong") or re.search("_(struct|fields|str|byte|f64|rec|chain|wrap|mut|mut_arg|array|tuple|typed)$", f.name)]
+    if quick: fns = [f for f in fns if f.name in ("g_true", "p_off_by_one", "p_trap_at_top", "b_wrong", "i_wrong", "n_right", "n_wrong", "e_rec_forever", "e_rec_wrong") or re.search("_(struct|fields|str|byte|f64|rec|chain|wrap|mut|mut_arg|array|tuple|typed)$", f.name)]
     for f in fns:
         if f.name in ("g_wrap", "p_wrap"): f.wrap = True
         if f.name in ("g_mut", "p_mut"): f.modes = {"a": "mut"}
     for f in fns: f.recursive = "_rec" in f.name
-    liar = f"{work}/liar.sh"
+    liar = f"{work}/liar.py"
     with open(liar, "w") as f: f.write(LIAR)
-    os.chmod(liar, 0o755)
-    binary, said, _ = build(f"{work}/selftest", fns)
+    binary, said, _ = build(f"{work}/selftest", [fns])[0]
     if not binary:
         print("selftest: does not compile\n" + said)
         return 2
-    verdicts, why = prove(liar, f"{work}/selftest/vc.blood", fns, f"{work}/wself")
-    if why:
-        print("selftest: verdicts not read: " + why)
+    # Each function as a program of its own, all in one run.
+    got = prove(liar, f"{work}/selftest/vc", [closure(f, fns) for f in fns], f"{work}/wself")
+    if any(why for _, why in got):
+        print("selftest: verdicts not read: " + next(why for _, why in got if why))
         return 2
+    verdicts = {f.name: said[f.name] for f, (said, _) in zip(fns, got)}
+    # A program that breaks the run must cost only itself its verdicts.
+    for name, want in (("x_crash", "status 3"), ("x_hang", "timeout"), ("x_mute", "no verdict")):
+        good, evil = [f for f in fns if f.name in ("g_true", "p_off_by_one")], F(name, u, "u8", [], ["r == a"], "a")
+        a, b, c = prove(liar, f"{work}/selftest/vc", [good[:1], [evil], good[1:]], f"{work}/wself", 2)
+        if a != ({good[0].name: ("PROVED", [": 1 checks"])}, "") or c != ({good[1].name: ("PROVED", [": 1 checks"])}, "") or b[0] or not b[1].startswith(want):
+            print(f"selftest FAILED: {name} in a run with others gives {a}, {b}, {c}")
+            return 2
+        if not quick: print(f"  ok   {name} costs only itself its verdict: {b[1].splitlines()[0]}")
     bugs = {b.fn.name: b for b in judge(binary, fns, verdicts, random.Random(0), collections.Counter(), interpret=False)}
     ok = True
     for f in fns:
@@ -2185,7 +2393,7 @@ def preflight(args, wanted):
         return None
     made, broken = {}, 0
     todo = [(args.seed, n, args.functions, 0.25, args.feature) for n in wanted] + REGRESSIONS
-    with multiprocessing.get_context("fork").Pool(4) as pool: ready = pool.map(try_generate, todo, 4)
+    with multiprocessing.get_context("spawn" if WINDOWS else "fork").Pool(4 if args.jobs > 2 else args.jobs) as pool: ready = pool.map(try_generate, todo, 4)
     for case, fns in zip(todo, ready):
         try: made[case] = fns or generate(*case)
         except Exception as e:
@@ -2197,7 +2405,7 @@ def preflight(args, wanted):
             print(f"preflight: the generator no longer makes {', '.join(sorted(set(marks) - there))}")
             return None
     folder = f"{args.work}/preflight"
-    shutil.rmtree(folder, ignore_errors=True)
+    wiped(folder)
     os.makedirs(folder)
     with open(f"{folder}/package.blood", "w") as f: f.write('Package {\n    name: "preflight"\n}\n')
     cases, places = list(made), []
@@ -2210,11 +2418,12 @@ def preflight(args, wanted):
     for m in re.finditer(r"^\[\w+\] (?:rejected )?([\w ]+): (.*)\n *--> p(\d+)\.blood:(\d+):", said, re.M):
         hits += 1
         # Blood proves some contracts false by itself. That is an answer about the function, not a bad program.
-        if m[1].endswith("_static"):
-            refused += 1
-            continue
         case = cases[int(m[3])]
         name = next((f.name for end, f in places[int(m[3])] if int(m[4]) <= end), "the driver")
+        if m[1].endswith("_static"):
+            refused += 1
+            if int(m[3]) < len(wanted): args.refused.setdefault(case[1], set()).add(name)
+            continue
         broken += 1
         save_error(args, case[1], made[case], GeneratorBug(f"does not compile: {m[1]} in {name}: {m[2][:400]}"), case[0], case[3], case[4])
     if code != 0 and not hits:
@@ -2246,7 +2455,7 @@ def main():
     ap.add_argument("--feature", choices=FEATURES, help="every program uses this feature and no other of the later ones")
     ap.add_argument("--alone", type=int, default=5, metavar="K", help="every K-th program is also proved function by function")
     args = ap.parse_args()
-    for s in (signal.SIGTERM, signal.SIGINT): signal.signal(s, stop)
+    for s in {signal.SIGTERM, signal.SIGINT, getattr(signal, "SIGBREAK", signal.SIGINT)}: signal.signal(s, stop)
     args.work = os.path.abspath(os.path.expanduser(args.programs if args.selftest and args.programs else args.work))
     args.folder = args.work
     # Everything this script writes lives in one folder of its own.
@@ -2257,25 +2466,29 @@ def main():
     os.makedirs(args.work, exist_ok=True)
     if args.selftest: return selftest(args.work)
     if not args.programs and not args.preflight: ap.error("say how many programs")
-    args.count, args.stop, args.differ, args.low = int(args.programs or 0), threading.Event(), [], []
+    args.count, args.stop, args.differ, args.low, args.refused = int(args.programs or 0), threading.Event(), [], [], {}
     wanted = range(args.count) if args.only is None else [args.only]
     made = preflight(args, wanted)
     if made is None: return 2
     shutil.rmtree(f"{args.work}/preflight", ignore_errors=True)
     if args.preflight: return 0
     total, bugs, lost = collections.Counter(), [], []
-    start, tool = time.time(), pin(args)
-    slots = list(range(args.jobs))
+    start, tool, done = time.time(), pin(args), 0
+    SPOILED.clear()
     with ThreadPoolExecutor(args.jobs) as pool:
-        jobs = [(n, pool.submit(guarded, n, made[n], args, slots)) for n in wanted]
-        for k, (n, j) in enumerate(jobs):
-            t, b, why = j.result()
-            total += t
-            bugs += b
-            if why: lost.append((n, why))
-            if k % 10 == 9: print(f"... {k + 1} programs, {total['verdict PROVED']} proved, {len(bugs)} wrong verdicts, {len(lost)} lost, {time.time() - start:.0f} s", flush=True)
-    print(f"\n{len(jobs)} programs, seed {args.seed}, {args.functions} functions each, {time.time() - start:.0f} s, bprove binary {tool}")
-    print("  slowest files: " + ", ".join(f"program {n} {t:.0f} s" for t, n in sorted(TIMES, reverse=True)[:3]))
+        for k in range(0, len(wanted), BATCH):
+            ps = [Program(n, made[n]) for n in wanted[k:k + BATCH]]
+            batch(ps, args, pool)
+            for p in ps:
+                total += p.tally
+                bugs += p.bugs
+                if p.lost: lost.append((p.n, p.lost))
+            done += len(ps)
+            line = f"... {done} programs, {total['verdict PROVED']} proved, {total['verdict BROKEN']} broken, {len(bugs)} wrong verdicts, {len(lost)} lost, {len(args.differ)} batching differences, {time.time() - start:.0f} s"
+            print(line, flush=True)
+            with open(f"{args.folder}/progress.txt", "a") as f: f.write(f"seed {args.seed}, bprove {tool} {line}\n")
+    print(f"\n{done} programs, seed {args.seed}, {args.functions} functions each, {time.time() - start:.0f} s, bprove binary {tool}")
+    print("  compiling {:.0f} s and at the same time proving {:.0f} s, then running {:.0f} s".format(*[sum(t[i] for t in TIMES) for i in range(3)]))
     for k in sorted(k for k in total if isinstance(k, str)): print(f"  {total[k]:7}  {k}")
     used = sorted({k[1] for k in total if isinstance(k, tuple)})
     if used: print("  functions that use            PROVED  BROKEN  NOT PROVED  IF IT ENDS  other")
@@ -2290,6 +2503,7 @@ def main():
     checked, wrong = total["PROVED: functions run natively"], []
     if args.low: wrong.append(f"STOPPED EARLY: {args.low[0]}; {total['programs not started: disk space']} programs not started")
     if args.differ: wrong.append(f"{len(args.differ)} verdicts differ between a whole file and the function alone, saved under {args.work}/batching")
+    if SPOILED: wrong.append(f"{len(SPOILED)} programs got their verdicts only when asked about alone; the first run of several said: {SPOILED[0]}")
     if bugs: wrong.append(f"{len(bugs)} wrong verdicts, saved under {args.work}/bugs")
     if lost: wrong.append(f"{len(lost)} lost programs ({', '.join(str(n) for n, _ in lost)}), saved under {args.work}/errors")
     if not checked: wrong.append(f"no PROVED function was run natively ({total['verdict PROVED']} were PROVED)")

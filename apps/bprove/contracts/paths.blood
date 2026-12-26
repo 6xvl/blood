@@ -1,0 +1,134 @@
+/// Code that bprove can't follow, in every place where giving up on it could lose a path of the code around it.
+/// Everything from `const_in_callee` on is false and must never be PROVED; what comes before is only called.
+namespace paths
+
+struct S0 { v: u64 }
+struct S1 { v: S0 }
+struct S2 { v: S1 }
+struct S3 { v: S2 }
+struct S4 { v: S3 }
+struct S5 { v: S4 }
+struct S6 { v: S5 }
+struct S7 { v: S6 }
+struct S8 { v: S7 }
+struct S9 { v: S8 }
+struct S10 { v: S9 }
+
+// Too deep for bprove, and its caller has to make one up.
+fn deep() -> S10 ensures { r => true } { S10 { v: S9 { v: S8 { v: S7 { v: S6 { v: S5 { v: S4 { v: S3 { v: S2 { v: S1 { v: S0 { v: 1 } } } } } } } } } } } }
+
+const DEEP: u64 = { let _ = deep()
+ 1 }
+
+// A closure that is kept isn't followed either.
+fn apply(x: u64, f: u64 -> u64) -> u64 { f(x) }
+const ODD: u64 = apply(4, |a: u64| a + 1)
+
+fn early(x: u64) -> u64 { if x < 10 { return 1 }
+ let _ = DEEP
+ 0 }
+fn early_odd(x: u64) -> u64 { if x < 10 { return 1 }
+ if ODD == 5 { 0 } else { 0 } }
+fn early_call(x: u64) -> u64 { if x < 10 { return 1 }
+ let _ = deep()
+ 0 }
+fn early_twice(x: u64) -> u64 { if x == 3 { return 7 }
+ let y = early(x)
+ if y == 5 { return 5 }
+ let _ = DEEP
+ y }
+fn early_loop(x: u64) -> u64 { for i in 0..x { if i == 3 { return 1 }
+ let _ = DEEP }
+ 0 }
+fn picky(x: u64) -> u64 requires x < 10 || x >= 10 || DEEP > 0 ensures { r => r == x } { x }
+fn picky_odd(x: u64) -> u64 requires x < 10 || x >= 10 || ODD > 0 { x }
+fn picky_call(x: u64) -> u64 requires early(x) == 1 || x >= 10 { x }
+fn vague(x: u64) -> u64 ensures { r => r <= x || DEEP > 1 } { x }
+
+// x = 3
+fn const_in_callee(x: u64) -> u64 ensures { r => r == 0 } { early(x) }
+fn closure_in_callee(x: u64) -> u64 ensures { r => r == 0 } { early_odd(x) }
+fn call_in_callee(x: u64) -> u64 ensures { r => r == 0 } { early_call(x) }
+fn const_nested(x: u64) -> u64 ensures { r => r == 0 } { early_twice(x) }
+fn const_nested_one(x: u64) -> u64 ensures { r => r <= 1 } { early_twice(x) }
+fn const_here(x: u64) -> u64 ensures { r => r == 0 } { if x < 10 { return 1 }
+ let _ = DEEP
+ 0 }
+fn const_in_assert(x: u64) -> u64 ensures { r => r == 0 } { if x < 10 { return 1 }
+ assert DEEP > 0 || x >= 10
+ 0 }
+fn const_in_branch(x: u64) -> u64 ensures { r => r == 0 } { if x < 10 || DEEP > 5 { return 1 }
+ 0 }
+
+// x = 4
+fn const_in_loop(x: u64) -> u64 ensures { r => r == 0 } { early_loop(x) }
+fn callee_in_loop(x: u64) -> u64 ensures { r => r == 0 } { let s: u64 = 0
+ for i in 0..x { let e = early(i)
+ if e == 1 { s = 1 } }
+ s }
+
+// always
+fn const_in_requires(x: u64) -> u64 ensures { r => r <= x || r > x } { let r = picky(x)
+ assert false
+ r }
+fn closure_in_requires(x: u64) -> u64 ensures { r => r <= x || r > x } { let r = picky_odd(x)
+ assert false
+ r }
+fn callee_in_requires(x: u64) -> u64 ensures { r => r <= x || r > x } { let r = picky_call(x)
+ assert false
+ r }
+fn after_requires(x: u64) -> u64 ensures { r => r >= 10 } { picky(x) }
+fn const_in_ensures(x: u64) -> u64 ensures { r => r <= x || r > x } { let r = vague(x)
+ assert false
+ r }
+fn twice_required(x: u64) -> u64 ensures { r => r <= x || r > x } { let a = picky(x)
+ let b = picky(a)
+ assert a != b
+ b }
+
+// A loop in the condition of a loop. always
+fn loop_in_condition(n: u64) -> u64 requires n < 100 ensures { r => r == 0 } { let i: u64 = 0
+ while { let k: u64 = 0
+ while k < 3 { k += 1 }
+ i < n + k } { i += 1 }
+ i }
+fn loop_in_condition_exits(n: u64) -> u64 requires n < 100 ensures { r => r == 1 } { let i: u64 = 0
+ while { let k: u64 = 0
+ while k < 3 { if n == 7 { return 2 }
+ k += 1 }
+ i < n } { i += 1 }
+ 1 }
+
+// One call goes on in two ways, and both write the same places: neither may see what the other wrote.
+fn pick(c: bool) -> u64 { if c { 1 } else { 2 } }
+fn set(mut x: u64, c: bool) { if c { x = 1 } else { x = 2 } }
+fn split(c: bool) -> u64 ensures { r => (c && r == 11) || (!c && r == 22) } {
+    let a = pick(c)
+    let b = a * 10
+    a + b
+}
+fn bad_split_one(c: bool) -> u64 ensures { r => r == 11 } {
+    let a = pick(c)
+    let b = a * 10
+    a + b
+}
+fn bad_split_two(c: bool) -> u64 ensures { r => r == 22 } {
+    let a = pick(c)
+    let b = a * 10
+    a + b
+}
+fn split_lent(c: bool) -> u64 ensures { r => (c && r == 1) || (!c && r == 2) } {
+    let a: u64 = 5
+    set(mut a, c)
+    a
+}
+fn bad_lent_one(c: bool) -> u64 ensures { r => r == 1 } {
+    let a: u64 = 5
+    set(mut a, c)
+    a
+}
+fn bad_lent_two(c: bool) -> u64 ensures { r => r == 2 } {
+    let a: u64 = 5
+    set(mut a, c)
+    a
+}

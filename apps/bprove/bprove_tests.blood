@@ -1,125 +1,93 @@
-/// What the translator must refuse, and what it must ask for. No AnTT needed.
+/// The parts that need neither AnTT nor a package: the tables, the count of paths, and what is said to and by other programs.
+/// What bprove says about whole functions is tested by `check-contracts.sh`, `edges.py` and `fuzz.py`.
 namespace bprove
 
-/// "" when `src`'s only function is modelled, else why not.
-fn refusal(src: str) -> str {
-    try {
-        let tree = blood.parse("namespace t\n$src")?
-        let _ = goals_of(tree, tree.items[0])?
-        ""
-    } catch {
-        Unsupported { why, .. } => why.clone(),
-        _ => "does not parse",
+/// What arithmetic owes and how many ways it can end, "" when it isn't modelled.
+fn owes_for(rule: Rule, wraps: bool, args: Vec<Val>) -> str {
+    let cx = Cx {}
+    let ends = try { arith(rule, wraps, args, mut cx, State {}, 1)?.len() } catch { Unsupported { .. } => return "" }
+    let out = "$ends:"
+    for g in cx.goals { out.push(" ${g.what};") }
+    out
+}
+
+test "operators owe what can trap, wrapping only silences overflow" {
+    let u: Vec<Val> = [number("v0", "u8"), number("v1", "u8")]
+    let i: Vec<Val> = [number("v0", "i8"), number("v1", "i8")]
+    assert owes_for(.Add, false, u) == "1: `+` does not overflow;" && owes_for(.Add, true, u) == "1:"
+    assert owes_for(.Add, false, i) == "1: `+` does not overflow; `+` does not overflow;" && owes_for(.Mul, true, i) == "1:"
+    assert owes_for(.Sub, false, u) == "1: `-` does not go below zero;"
+    for w in [false, true] {
+        assert owes_for(.Div, w, u) == "1: no division by zero;"
+        assert owes_for(.Rem, w, i) == "4: no division by zero; `/` does not overflow;"
+    }
+    assert owes_for(.Shl, false, i).contains("number of bits") && owes_for(.Shr, true, i) == "1:"
+    assert owes_for(.Neg, false, [number("v0", "i8")]) == "1: `-` does not overflow;"
+    assert owes_for(.Not, false, [number("v0", "u8")]) == "1:"
+}
+
+test "an operation without a row, or on other types, is refused" {
+    assert owes_for(.Neg, false, [number("v0", "u8")]) == ""
+    assert owes_for(.Add, false, [number("v0", "u8"), number("v1", "u16")]) == ""
+    assert owes_for(.Add, false, [number("v0", "u8"), boolean(true)]) == ""
+    assert rule_of(.BufIntoStrUnchecked).is_none() && rule_of(.BufPop) == .Some(.Pop)
+}
+
+test "every row is about something, and every rule that can trap has an outcome" {
+    for t in TRAPS {
+        assert !t.when.is_empty() && !t.what.is_empty()
+        let found = false
+        for r in RESULTS { if r.rule == t.rule { found = true } }
+        assert found
+    }
+    for a in OPS {
+        let same: u64 = 0
+        for b in OPS { if a.id == b.id { same += 1 } }
+        assert same == 1
     }
 }
 
-fn asks(src: str, what: str) -> bool {
-    try {
-        let tree = blood.parse("namespace t\n$src")?
-        let cx = goals_of(tree, tree.items[0])?
-        for g in cx.goals { if g.what.contains(what) { return true } }
-        false
-    } catch {
-        _ => false,
+test "the table agrees with the compiler's own list of what can trap" {
+    for o in OPS {
+        let may = false
+        for t in TRAPS { if t.rule == o.rule { may = true } }
+        // These can only run out of memory, or say so without doing it: `edges.py` runs them past every edge.
+        if o.id == .BufPush || o.id == .BufTruncate || o.id == .Cast { assert !may; continue }
+        assert may != blood.intrinsics.row_at(o.id).total
     }
 }
 
-test "plain arithmetic is modelled" {
-    assert refusal("fn f(a: u64) -> u64 { a / 2 }") == ""
+test "numbers are stored in order, negative ones too" {
+    assert stored(0, "u8") == .Some("0") && stored(255, "u8") == .Some("255") && stored(300, "u8") == .Some("44")
+    assert stored(0, "i8") == .Some("128") && stored(std.u64.MAX, "i8") == .Some("127") && stored(127, "i8") == .Some("255")
+    assert stored(1 << 63, "i64") == .Some("0") && stored(1, "f64").is_none()
 }
 
-test "break with a value, generics and effects are refused" {
-    assert refusal("fn f(a: u64) -> u64 { let s: u64 = 0\n for i in 0..a { s += i\n break 3 }\n s }") != ""
-    assert refusal("fn f<T>(a: u64) -> u64 { a }") != ""
-    assert refusal("fn f(a: u64) -> u64 needs { E } { a }") != ""
-    assert refusal("fn f(a: u64) -> u64 { g(a) }") != ""
+test "a path that goes missing shows in the count" {
+    let wk = Walk {}
+    fork(mut wk, 3)
+    assert wk.open == 3
+    ends_with(mut wk, End { st: State {}, val: nothing(), raised: .None, left: [] })
+    owes(mut wk, false, goal("x", 1, State {}))
+    assert wk.open == 1 && wk.ended == wk.ends.len() && wk.owed == wk.cx.goals.len()
+    owes(mut wk, true, goal("x", 1, State {}))
+    assert wk.open == 0 && wk.owed == 1 && wk.closed == 1
 }
 
-test "@cold and typed literals are modelled, wrong ones are not" {
-    assert refusal("@cold\nfn f(a: u64) -> u64 { a }") == ""
-    assert refusal("fn f() -> i8 { -128i8 }") == ""
-    assert refusal("fn f() -> i8 { 128i8 }") != "" && refusal("fn f() -> u8 { 256u8 }") != "" && refusal("fn f() -> u64 { 1u65 }") != ""
-    assert refusal("fn f(a: u8) -> bool { a < 3u64 }") != ""
+test "only what a call or constant collected is added to its caller" {
+    let wk = Walk { cx: Cx { next: 3, calls: ["a"] } }
+    wk.ends.push(End { st: State {}, val: nothing(), raised: .None, left: [] })
+    let had = Walk { cx: Cx { next: 9, calls: ["a", "b"], goals: [goal("x", 1, State {})] } }
+    had.ends = [End { st: State {}, val: boolean(true), raised: .None, left: [] }]
+    let got = join(mut wk, move had)
+    assert got.len() == 1 && wk.ends.len() == 1 && wk.cx.calls.len() == 2 && wk.cx.goals.len() == 1 && wk.cx.next == 9
 }
 
-test "wrapping silences + - * and shifts, not /, contracts or other functions" {
-    let w = "@overflow(wrap)\nfn f(a: i64, b: i64) -> i64"
-    for op in ["+", "-", "*"] { assert refusal("$w { a $op b }") == "" && !asks("$w { a $op b }", "overflow") }
-    assert refusal("$w { -a }") == "" && !asks("$w { -a }", "overflow")
-    assert !asks("@overflow(wrap)\nfn f(a: u8, n: u8) -> u8 { a << n }", "number of bits")
-    assert asks("$w { a / b }", "division by zero") && asks("$w { a % b }", "`/` does not overflow")
-    assert asks("$w ensures { r => r == a + b } { a + b }", "`+` does not overflow")
-    assert asks("@overflow(wrap)\nfn f(a: u8) -> u8 { g(a) + 1 }\nfn g(a: u8) -> u8 requires a + 1 > 0 { a }", "`+` does not overflow")
-    assert asks("@overflow(trap)\nfn f(a: u8) -> u8 { a + 1 }", "`+` does not overflow")
-    assert refusal("@overflow(saturate)\nfn f(a: u8) -> u8 { a }") != ""
-}
-
-test "a `move` parameter is modelled" { assert refusal("fn f(move v: Vec<u64>) -> u64 { v.len() }") == "" }
-
-test "`mut` lends a local, and nothing that can't be followed" {
-    let g = "fn g(mut a: u64, b: Option<u64>) { a = 1 }"
-    assert refusal("fn f(mut a: u64) -> u64 { a }") == ""
-    assert refusal("fn f(a: u64) { let x = a\n g(mut x, .None) }\n$g") == ""
-    assert refusal("fn f(a: u64) { let x = a\n g(x, .None) }\n$g") != ""
-    assert refusal("fn f(v: Vec<u64>) { let w = v.clone()\n g(mut w[0], .None) }\n$g") != ""
-    assert refusal("fn f(a: u64) { let x: (u64, u64) = (a, a)\n g(mut x.0, .Some(x.1)) }\n$g") != ""
-    assert refusal("fn f(o: Q) { let p = o.clone()\n g(mut p.n, p.o) }\n$g\nstruct Q { n: u64, o: Option<u64> }") != ""
-    assert refusal("fn f(v: Vec<u64>) { let w = v.clone()\n let x: u64 = 1\n w.push(mut x) }") != ""
-}
-
-test "arrays, tuples and the length field are modelled, other new types are not" {
-    assert asks("fn f(a: [u8; 4], i: u64) -> u8 { a[i] }", "inside the list")
-    assert refusal("fn f(a: [[u32; 8]; 2]) -> u32 { a[1][7] }") == ""
-    assert refusal("fn f(a: (u64, (u8, [u8; 2]))) -> u64 { a.0 }") == ""
-    assert refusal("fn f() -> [u8; 4] { [1, 2, 3, 4] }") == "" && refusal("fn f() -> [u8; 4] { [1, 2, 3] }") != ""
-    assert refusal("fn f(a: [u8; 4]) { let b = a\n b.clear() }") != ""
-    assert refusal("fn f(a: [u8]) -> u64 { a.len }") == "" && refusal("fn f(a: Option<u8>) -> u64 { a.len }") != ""
-    assert refusal("fn f(a: simd<u8, 16>) -> u64 { 0 }") != "" && refusal("fn f(a: u64 -> u64) -> u64 { 0 }") != ""
-}
-
-test "every trap becomes a question" {
-    assert asks("fn f(a: u64, b: u64) -> u64 { a + b }", "`+` does not overflow")
-    assert asks("fn f(a: u64, b: u64) -> u64 { a * b }", "`*` does not overflow")
-    assert asks("fn f(a: u64, b: u64) -> u64 { a - b }", "below zero")
-    assert asks("fn f(a: u64, b: u64) -> u64 { a % b }", "division by zero")
-    assert asks("fn f(a: u8) -> u8 { let x: u8 = 300\n x }", "literal fits")
-}
-
-test "an early return still owes the ensures" {
-    assert asks("fn f(a: u64) -> u64 ensures { r => r > 0 } { if a == 0 { return a }\n a }", "`ensures` holds")
-}
-
-test "a loop owes its asserts on the first and next rounds" {
-    let f = "fn f(n: u64) -> u64 { let s: u64 = 0\n for i in 0..n { assert s <= i\n s += 1 }\n s }"
-    assert refusal(f) == ""
-    assert asks(f, "on the first round")
-    assert asks(f, "on the next round")
-}
-
-test "a read past the end of a text is asked about" {
-    assert asks("fn f(s: str, i: u64) -> u8 { s.byte(i) }", "inside the text")
-}
-
-test "slices, unknown methods, missing fields and generic structs are refused" {
-    assert refusal("fn f(s: str) -> str { s[0..1] }") != ""
-    assert refusal("fn f(s: str) -> str { s.trim() }") != ""
-    assert refusal("fn f(a: u64) -> u64 { a.x }") != ""
-    assert refusal("fn f(p: Q) -> u64 { p.x }") != ""
-    assert refusal("fn f(a: Map<u64, u64>) -> u64 { 0 }") != ""
-}
-
-test "signed numbers, lists, options and failing functions are modelled" {
-    assert refusal("fn f(a: i64, b: i64) -> i64 { a / b }") == ""
-    assert asks("fn f(a: i64, b: i64) -> i64 { a / b }", "`/` does not overflow")
-    assert asks("fn f(a: i8) -> i8 { -a }", "`-` does not overflow")
-    assert asks("fn f(a: u8, n: u8) -> u8 { a << n }", "number of bits")
-    assert asks("fn f(v: Vec<u64>, i: u64) -> u64 { v[i] }", "inside the list")
-    assert refusal("fn f(a: Option<u64>) -> u64 { a ?? 0 }") == ""
-    assert refusal("fn f(a: u64) -> u64 fails { E } { a }") == ""
-}
-
-test "a match owes every case" {
-    assert asks("fn f(a: Option<u64>) -> u64 { match a { .Some(x) => x } }", "covers every case")
+test "only the released builds of Blood are known" {
+    let said = "{\"ok\":true,\"version\":\"${blood.BLOOD_VERSION}\",\"compiler\":\"${BUILDS[0]}\",\"store_vintage\":\"${blood.Hash.hex(blood.drive_core.store_vintage())}\"}"
+    assert known_build(said) && known_build(said.replace(BUILDS[0], BUILDS[1])) && known_build(said.replace(":", ": "))
+    assert !known_build(said.replace(BUILDS[0], "0${BUILDS[0]}")) && !known_build(said.replace(blood.BLOOD_VERSION, "0.0.24"))
+    assert !known_build(said.replace("vintage\":\"", "vintage\":\"0")) && !known_build("")
 }
 
 fn parsed(said: str, fact: str) -> bool { holds(fact, suggested(said)) catch { std.Malformed { .. } => false, } }
@@ -139,17 +107,55 @@ test "a refusal is matched to its own goal only" {
     assert said_of(said, "g12").contains("9") && said_of(said, "g2").is_empty()
 }
 
+/// How many of g0, g1 and g2 count as refused after a run that ended with 1, "open" when it doesn't settle them.
+fn told_after(said: str) -> str { if refused_names("refused $said", ["g0", "g1", "g2"]) is .Some(n) { "${n.len()}" } else { "open" } }
+
+fn sum_line(yes: u64, no: u64) -> str { "src/Lib.antt: $yes declaration(s) admitted, $no rejected, 0 with holes\n" }
+
+test "a refusal proves the other goals only when AnTT accounts for every one" {
+    let g1 = "src/Lib.antt:7:30: NoProofFound: in `g1`: x\n"
+    let g2 = "src/Lib.antt:9:30: NoProofFound: in `g2`: x\n"
+    assert told_after("$g1${sum_line(2, 1)}") == "1" && told_after("$g1$g2${sum_line(1, 2)}") == "2"
+    // A count that doesn't fit the names, a goal refused without a name, and no count at all.
+    assert told_after("$g1${sum_line(1, 2)}") == "open" && told_after("$g1${sum_line(3, 0)}") == "open" && told_after("$g1${sum_line(1, 1)}") == "open"
+    assert told_after("src/Lib.antt:7:30: Odd\n${sum_line(2, 1)}") == "open" && told_after(g1) == "open" && told_after(sum_line(3, 0)) == "open"
+    // A name that wasn't sent would hide which goal was refused.
+    assert told_after("src/Lib.antt:7:30: NoProofFound: in `g7`: x\n${sum_line(2, 1)}") == "open"
+    assert told_after("$g1${sum_line(2, 1).replace("0 with", "1 with")}") == "open"
+    assert told_after("$g1${sum_line(2, 1).replace("holes", "holes; not accepted: x")}") == "open"
+    // After a limit nothing is settled.
+    assert refused_names("limit $g1${sum_line(2, 1)}", ["g0", "g1", "g2"]) is .None
+}
+
 fn answer(status: std.sys.Exit, stdout: str) -> str {
-    try { answer_of(std.sys.Output { status, stdout: stdout.clone(), stderr: "" })? } catch { NoVerdicts { .. } => "none" }
+    try { answer_of(std.sys.Output { status, stdout: stdout.clone(), stderr: "" }, 3)? } catch { NoVerdicts { .. } => "none" }
 }
 
 test "only a refusal that names the file counts as AnTT's answer" {
-    assert answer(.Code { code: 0 }, "") == ""
+    assert answer(.Code { code: 0 }, "\n${sum_line(3, 0)}") == "" && answer(.Code { code: 0 }, "\r\n${sum_line(3, 0).replace("\n", "\r\n")}") == ""
     assert answer(.Code { code: 1 }, "src/Lib.antt:5:2: No: in `g1`: x").contains("in `g1`")
     assert said_of(answer(.Code { code: 1 }, "src\\Lib.antt:5:2: No: in `g1`: x"), "g1") != ""
     assert answer(.Code { code: 3 }, "src/Lib.antt: step-limit").contains("step-limit")
     assert answer(.Code { code: 1 }, "") == "none" && answer(.Code { code: 2 }, "src/Lib.antt") == "none"
     assert answer(.Code { code: 101 }, "src/Lib.antt") == "none" && answer(.Signal { number: 11 }, "src/Lib.antt") == "none"
+}
+
+test "a status of 0 is an answer only when AnTT counted every theorem as admitted" {
+    let zero = std.sys.Exit.Code { code: 0 }
+    for said in ["", sum_line(2, 0), sum_line(4, 0), sum_line(2, 1), sum_line(3, 0).replace("0 with", "1 with"), "src/Lib.antt:7:30: No: in `g1`: x\n${sum_line(3, 0)}"] {
+        assert answer(zero, "\n$said") == "none"
+    }
+    // The same through a whole run: when one process lies, nobody gets a verdict, and nothing is saved.
+    for mode in ["fine", "silent", "short"] {
+        provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks, Tools(mode) } {
+            std.sys.Fs.make_dir_all("${at("w")}/src")?
+            let goals: Vec<Goal> = []
+            for i in 0..900 { goals.push(Goal { what: "", at: 0, vars: [], hyps: ["($i < 1)"] }) }
+            let c = Checker { antt: "antt", dir: at("w"), build: "1" }
+            assert (try { let _ = decide(mut c, goals)?; "verdicts" } catch { NoVerdicts { .. } => "none", _ => ?, }) == if mode == "fine" { "verdicts" } else { "none" }
+            assert c.proofs.is_empty() == (mode != "fine") && (std.sys.Fs.read_text("${at("w")}/proved") ?? "").is_empty() == (mode != "fine")
+        }
+    }
 }
 
 fn done(status: std.sys.Exit, stdout: str) -> Option<u8> {
@@ -178,12 +184,23 @@ layer Tools(mode: str): std.sys.Process needs { std.sys.Fs } {
             std.sys.write_text(at("asked"), "${cmd.cwd}|${std.text.join(cmd.args, "|")}")?
             if mode == "refused" { code = 1 }
             if mode == "edited" { std.sys.write_text(at("a.blood"), "namespace t\nfn f() -> str { 5 }\n")? }
-        } else if cmd.args[0] == "check" {
-            if mode == "edited later" { std.sys.write_text(at("a.blood"), "namespace t\nfn g() -> str { 5 }\n")? }
+        } else {
             let text = std.sys.Fs.read_text("${cmd.cwd}/src/Lib.antt") ?? ""
             if text.contains("bad :") && mode != "yes" { code = 1; said = "src/Lib.antt:4:1: No: in `bad`: x" }
-            // The first goal says that no input meets `requires`: false for these files.
-            if text.contains("g0 :") { code = if mode == "crash" { 101 } else { 1 }; said = "src/Lib.antt:4:1: No: in `g0`: x" }
+            if mode == "crash" { code = 101 }
+            if mode == "limit" {
+                std.sys.write_text(at("runs"), "${std.sys.Fs.read_text(at("runs")) ?? ""}.")?
+                // It gives up on one goal without naming it, and refuses another by name.
+                for part in text.split("\n") { if part.contains("(5 < 5)") && part.contains(" : ") { code = 1; said = "src/Lib.antt:4:1: No: in `${part.split(" : ")[0]}`: x" } }
+                if text.contains("(3 < 3)") { code = 3; said = "src/Lib.antt: step-limit" }
+            }
+            if code == 0 {
+                let sent: u64 = 0
+                for part in text.split("\n") { if part.contains(" : ") { sent += 1 } }
+                // Only the run that holds goal 500 lies.
+                let lies = text.contains("(500 < 1)")
+                if !(lies && mode == "silent") { said = "\n${sum_line(if lies && mode == "short" { sent - 1 } else { sent }, 0)}" }
+            }
         }
         std.sys.Output { status: .Code { code }, stdout: said, stderr: "" }
     }
@@ -197,22 +214,14 @@ layer Tools(mode: str): std.sys.Process needs { std.sys.Fs } {
 /// `name` in the only folder of these tests.
 fn at(name: str) -> str { if std.os.windows() { "C:\\w\\$name" } else { "/w/$name" } }
 
-fn env(checked: str) -> std.sys.EnvMap fails { std.Malformed } {
-    std.sys.EnvMap.from([("ANTT_HOME", at("antt")), ("BPROVE_WORK", at("work")), ("BPROVE_CHECKED", checked.clone())])?
-}
-
 const SMALL: str = "namespace t\nfn f(a: u64) -> u64 ensures { r => r == a } { a }\n"
 
-/// What `bprove a.blood` says, or why it says nothing, and what `blood` was asked.
-fn whole_run(src: str) -> (str, str) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+/// The text that `accepted` lets through, or why it doesn't, and what `blood` was asked.
+fn let_through() -> (str, str) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     let said = try {
-        let sep = if std.os.windows() { "\\" } else { "/" }
-        let bin = "${at("antt")}${sep}target${sep}release"
-        std.sys.Fs.make_dir_all(bin)?
-        std.sys.write_text("$bin$sep${if std.os.windows() { "antt.exe" } else { "antt" }}", "")?
-        std.sys.write_text(at("a.blood"), src)?
-        let (text, proved) = verdicts([at("a.blood")])?
-        "$proved $text"
+        std.sys.Fs.make_dir_all(at("w"))?
+        std.sys.write_text(at("a.blood"), SMALL)?
+        accepted("blood", [at("a.blood")])?[0].text.clone()
     } catch {
         NoVerdicts { why } => "none: $why",
         std.Malformed { .. } => "malformed",
@@ -222,44 +231,53 @@ fn whole_run(src: str) -> (str, str) needs { std.sys.Process, std.sys.Fs, std.sy
 }
 
 test "blood check comes first, on the file's own path and from its folder" {
-    let want = ""
-    provide { std.sys.MemFs, std.sys.Env.Fixed(env("")?), Tools("fine") } {
-        let (said, asked) = whole_run(SMALL)
-        assert said.starts_with("true ") && said.contains("  PROVED       f (line 2)")
-        assert said.ends_with("\n1 of 1 proved, 0 broken, 0 not supported\n")
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("BPROVE_CHECKED", "")])?), Tools("fine") } {
+        let (said, asked) = let_through()
+        assert said == SMALL
         // The file system of these tests writes `/` on Windows too.
         assert asked.replace("\\", "/") == if std.os.windows() { "C:/w|check|C:/w/a.blood" } else { "/w|check|/w/a.blood" }
-        want = said
     }
-    provide { std.sys.MemFs, std.sys.Env.Fixed(env("")?), Tools("fine") } {
-        assert whole_run(SMALL.replace("\n", "\r\n")).0 == want
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("BPROVE_CHECKED", "")])?), Tools("refused") } {
+        assert let_through().0.contains("must pass blood check first")
     }
-    provide { std.sys.MemFs, std.sys.Env.Fixed(env("")?), Tools("refused") } {
-        let (said, _) = whole_run(SMALL)
-        assert said.starts_with("none: ") && said.contains("must pass blood check first")
-    }
-    provide { std.sys.MemFs, std.sys.Env.Fixed(env("1")?), Tools("refused") } {
-        let (said, asked) = whole_run(SMALL)
-        assert said == want && asked == ""
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("BPROVE_CHECKED", "1")])?), Tools("refused") } {
+        let (said, asked) = let_through()
+        assert said == SMALL && asked == ""
     }
 }
 
 test "the verdicts are about the text that blood check read" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(env("")?), Tools("edited") } {
-        let (said, _) = whole_run(SMALL)
-        assert said.starts_with("none: ") && said.contains("changed while blood check read it")
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("BPROVE_CHECKED", "")])?), Tools("edited") } {
+        assert let_through().0.contains("changed while blood check read it")
     }
-    provide { std.sys.MemFs, std.sys.Env.Fixed(env("")?), Tools("edited later") } {
-        assert whole_run(SMALL).0.contains("  PROVED       f (line 2)")
+}
+
+fn tried_out() -> str needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+    try {
+        std.sys.Fs.make_dir_all("${at("w")}/src")?
+        self_test(Checker { antt: "antt", dir: at("w"), build: "1" })?
+        "fine"
+    } catch {
+        NoVerdicts { why } => why.clone(),
+        std.sys.IoError { kind, path } => "$path: ${kind.message()}",
     }
 }
 
 test "an AnTT that crashes or accepts everything gives no verdicts" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(env("")?), Tools("crash") } {
-        let (said, _) = whole_run(SMALL)
-        assert said.starts_with("none: ") && said.contains("AnTT stopped early")
-    }
-    provide { std.sys.MemFs, std.sys.Env.Fixed(env("")?), Tools("yes") } {
-        assert whole_run(SMALL).0 == "none: AnTT self-test failed"
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.Tasks.Deterministic, Tools("fine") } { assert tried_out() == "fine" }
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.Tasks.Deterministic, Tools("crash") } { assert tried_out().contains("AnTT stopped early") }
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.Tasks.Deterministic, Tools("yes") } { assert tried_out() == "AnTT self-test failed" }
+}
+
+test "a goal that AnTT gives up on or refuses takes no other goal with it" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks, Tools("limit") } {
+        std.sys.Fs.make_dir_all("${at("w")}/src")?
+        let goals: Vec<Goal> = []
+        for i in 0..900 { goals.push(Goal { what: "", at: 0, vars: [], hyps: [if i == 250 { "(3 < 3)" } else if i == 700 { "(5 < 5)" } else { "(1 < 1)" }] }) }
+        let c = Checker { antt: "antt", dir: at("w"), build: "1" }
+        let ok = decide(mut c, goals)?
+        for i in 0..900 { assert ok[i] == (i != 250 && i != 700) }
+        // Three batches; halving finds the first goal, and the second costs one more run.
+        assert (std.sys.Fs.read_text(at("runs")) ?? "").len() <= 25
     }
 }

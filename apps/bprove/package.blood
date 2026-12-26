@@ -4,4 +4,5 @@ Package {
     src: "."
     entry: "bprove.main"
     deps: [Dep { name: "blood", caps: [.Net] }]
+    ffi: Ffi { symbols: ["bprove_*"] }
 }

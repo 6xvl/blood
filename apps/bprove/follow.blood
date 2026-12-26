@@ -1,0 +1,732 @@
+/// Follows every path through a checked graph and lists what must be impossible for its contract to hold.
+namespace bprove
+
+pub const MAX_ENDS: u64 = 512
+pub const MAX_BLOCKS: u64 = 20000
+
+/// What the locals and temps of one call hold on one path.
+struct Frame { temps: Map<u64, Val> = Map.new(), locals: Map<u64, Val> = Map.new() }
+
+/// A path that left the function: with its result, or with the error of failure row `raised`. `left` holds what became of
+/// each `mut` parameter.
+struct End { st: State, val: Val, raised: Option<u64>, left: Vec<Val> }
+
+/// Where the blocks being followed stand towards the function's `requires`: past them, in the function's own, which its
+/// callers owe (`Own`), or in those of a call that is made by contract, where the path stops once they hold (`Owed`).
+@derive(Eq, Copy)
+enum Before { No, Own, Owed }
+
+/// A loop is followed in three parts. `Test`: its opening from a state that really comes there, so all that may trap is a goal.
+/// `Any`: its opening again from any state the rounds could make, now taken as passed, since `Test` covers every such state.
+/// `Round`: the rest of that round, which ends in `Test` again.
+@derive(Eq, Copy)
+enum Part { None, Test, Any, Round }
+
+/// `slot` is the loop's place in `Walk.loops`. `before` are the two sides of each comparison in the opening of the round being
+/// followed, by operation; `second` says that a round came before.
+struct Turn { head: u64, slot: u64, before: Vec<(u64, str, str)>, second: bool }
+
+/// `base` is on inside an assumption, `site` is the line of the outermost call for code of another function.
+struct Spot { before: Before, part: Part, base: bool, site: u32, turns: Vec<Turn>, seen: Vec<(u64, str, str)> }
+
+/// What shows that a loop ends: for one comparison, in one direction, all of `goals`.
+struct Measure { op: u64, up: bool, goals: Vec<Goal>, usable: bool }
+struct Rounds { at: u32, again: bool, ways: Vec<Measure>, known: bool }
+
+/// What following one function collects. A call or a constant gets a Walk of its own and only looks at its caller's, so
+/// giving up on it can't lose anything of the caller; `join` adds the two up when it worked.
+///
+/// A path that is lost is a trap nobody asks about, so all are counted: `open` are being followed, and each leaves that number
+/// by being counted in `ended`, `stopped` or `owed`, or in `closed` when it needs nothing more. `alone` compares the counts
+/// with what was collected. `stack` are the functions being followed.
+struct Walk {
+    cx: Cx = Cx {}
+    ends: Vec<End> = []
+    stops: Vec<(State, Frame)> = []
+    loops: Vec<Rounds> = []
+    stack: Vec<str> = []
+    open: u64 = 1
+    ended: u64 = 0
+    stopped: u64 = 0
+    owed: u64 = 0
+    closed: u64 = 0
+}
+
+/// Functions followed inside each other.
+pub const MAX_DEPTH: u64 = 40
+
+struct Way { st: State, f: Frame, raised: Option<(u64, Val)> }
+
+priv fn quiet(s: Spot) -> bool { s.base || s.before == .Own || s.part == .Any }
+
+/// One open path goes on as `n`.
+priv fn fork(mut wk: Walk, n: u64) { wk.open = wk.open + n - 1 }
+
+priv fn ends_with(mut wk: Walk, e: End) { wk.ends.push(e.clone()); wk.ended += 1; wk.open -= 1 }
+
+/// This path must be impossible, unless it is only assumed not to happen.
+priv fn owes(mut wk: Walk, hush: bool, g: Goal) {
+    if hush { wk.closed += 1 } else { wk.cx.goals.push(g.clone()); wk.owed += 1 }
+    wk.open -= 1
+}
+
+/// Nothing more to ask on this path: another one covers it.
+priv fn covered(mut wk: Walk) { wk.closed += 1; wk.open -= 1 }
+
+/// Add what a call or constant collected, and give back how it can end: the open path goes on as each of these. None is right
+/// when every path of it stopped at a goal or broke what is assumed.
+priv fn join(mut wk: Walk, move had: Walk) -> Vec<End> {
+    if had.ended == 0 { covered(mut wk) } else { fork(mut wk, had.ended) }
+    for g in had.cx.goals { wk.cx.goals.push(g.clone()) }
+    for g in had.cx.starts { wk.cx.starts.push(g.clone()) }
+    for x in had.cx.loose { wk.cx.loose.push(x.clone()) }
+    for x in had.cx.calls { if !wk.cx.calls.contains(x) { wk.cx.calls.push(x.clone()) } }
+    for x in had.cx.inlined { if !wk.cx.inlined.contains(x) { wk.cx.inlined.push(x.clone()) } }
+    for r in had.loops { wk.loops.push(r.clone()) }
+    wk.cx.next = had.cx.next
+    had.ends.clone()
+}
+
+/// `b` followed from operation `from` of block `to`, on a Walk of its own.
+priv fn alone(mut w: World, wk: Walk, b: Body, to: u64, from: u64, st: State, f: Frame, spot: Spot) -> Walk needs { std.sys.Fs, std.sys.Process } fails { Unsupported } {
+    let mine = Walk { cx: Cx { next: wk.cx.next, kinds: w.kinds.clone(), assume: spot.base }, stack: wk.stack.clone() }
+    mine.stack.push(b.id.clone())
+    if mine.stack.len() > MAX_DEPTH { fail no(0, "too many calls inside each other") }
+    if from == 0 { go(mut w, mut mine, b, to, st, f, spot)? } else { block_from(mut w, mut mine, b, to, from, st, f, spot)? }
+    settled(mut w, mine, b)?
+    mine
+}
+
+/// Every path is counted, and every count is backed by what was collected.
+priv fn settled(mut w: World, wk: Walk, b: Body) fails { Unsupported } {
+    let all = wk.ended + wk.stopped + wk.owed + wk.closed
+    if all > 0 && wk.open == 0 && wk.ends.len() == wk.ended && wk.stops.len() == wk.stopped && wk.cx.goals.len() >= wk.owed { return }
+    w.lost = true
+    fail no(0, "bprove lost a path through ${b.name}")
+}
+
+/// `alone`, or None when that isn't possible. While a function is followed, Unsupported is caught only here and, for a graph
+/// that can't be had, in `constant`.
+priv fn tried(mut w: World, wk: Walk, b: Body, f: Frame, st: State, base: bool, site: u32) -> Option<Walk> needs { std.sys.Fs, std.sys.Process } {
+    let spot = Spot { before: .No, part: .None, base, site, turns: [], seen: [] }
+    try { Option<Walk>.Some(alone(mut w, wk, b, ix(b.g.entry), 0, st, f, spot)?) } catch { Unsupported { .. } => Option<Walk>.None }
+}
+
+/// The model's name for a type, with what it holds in reach.
+priv fn tagged(mut w: World, mut wk: Walk, b: Body, ty: blood.TyId) -> str {
+    let tag = tag_of_ty(mut w, b, ty)
+    if wk.cx.kinds.len() != w.kinds.len() { wk.cx.kinds = w.kinds.clone() }
+    tag
+}
+
+priv fn temp(f: Frame, t: blood.cfg.TempId, at: u32) -> Val fails { Unsupported } { f.temps.get_cloned(ix(t)) ?? fail no(at, "a value with no known origin") }
+
+/// The part of `v` that `steps[k..]` lead to. An item of a list is any value of its type, once the index is inside.
+priv fn inside(mut w: World, mut wk: Walk, b: Body, v: Val, steps: Vec<blood.cfg.Step>, k: u64, f: Frame, mut st: State, at: u32) -> Val fails { Unsupported } {
+    if k == steps.len() { return v.clone() }
+    let name = match steps[k] {
+        .Field { index } => "$index"
+        .VariantField { variant, index } => "$variant.$index"
+        // A view is held as the value it looks at.
+        .Deref => return self(mut w, mut wk, b, v, steps, k + 1, f, mut st, at)?
+        .Element { at: i } => {
+            if !v.kind.starts_with("list:") { fail no(at, "indexing this is not modelled") }
+            let x = temp(f, i, at)?
+            let got = operate(.Item, [v.clone(), move x], list_parts(v.kind).1, mut wk.cx, st, at)?
+            st = got[0].0.clone()
+            let item = got[0].1.clone()
+            return self(mut w, mut wk, b, item, steps, k + 1, f, mut st, at)?
+        }
+        .UnionField { .. } => fail no(at, "unions are not modelled")
+    }
+    if !(v.kind.starts_with("struct:") || v.kind.starts_with("enum:")) { fail no(at, "a part of this value is not modelled") }
+    for p in v.parts { if p.name == name { return self(mut w, mut wk, b, p.val, steps, k + 1, f, mut st, at)? } }
+    fail no(at, "a part of this value is not known")
+}
+
+/// `v` with the part that `steps[k..]` lead to replaced by `x`.
+priv fn replaced(mut wk: Walk, v: Val, steps: Vec<blood.cfg.Step>, k: u64, x: Val, f: Frame, mut st: State, at: u32) -> Val fails { Unsupported } {
+    if k == steps.len() { return x.clone() }
+    let name = match steps[k] {
+        .Field { index } => "$index"
+        .VariantField { variant, index } => "$variant.$index"
+        .Element { at: i } => {
+            // What the items hold isn't followed, so only the index matters.
+            if !v.kind.starts_with("list:") { fail no(at, "indexing this is not modelled") }
+            let e = temp(f, i, at)?
+            st = operate(.Store, [v.clone(), move e, nothing()], "()", mut wk.cx, st, at)?[0].0.clone()
+            return v.clone()
+        }
+        _ => fail no(at, "a change through a reference is not modelled")
+    }
+    let r = v.clone()
+    for i in 0..r.parts.len() {
+        if r.parts[i].name == name { r.parts[i].val = self(mut wk, v.parts[i].val, steps, k + 1, x, f, mut st, at)?; return r }
+    }
+    fail no(at, "a part of this value is not known")
+}
+
+priv fn root_value(p: blood.cfg.Place, f: Frame, at: u32) -> Val fails { Unsupported } {
+    match p.root {
+        .Local { local } => f.locals.get_cloned(ix(local)) ?? fail no(at, "a value with no known origin")
+        .Temp { temp: t } => temp(f, t, at)?
+        .Arena { .. } => fail no(at, "regions are not modelled")
+    }
+}
+
+priv fn look(mut w: World, mut wk: Walk, b: Body, id: blood.cfg.PlaceId, f: Frame, mut st: State, at: u32) -> Val fails { Unsupported } {
+    let p = b.g.place(id)
+    inside(mut w, mut wk, b, root_value(p, f, at)?, p.steps, 0, f, mut st, at)?
+}
+
+priv fn put(mut wk: Walk, b: Body, id: blood.cfg.PlaceId, x: Val, mut f: Frame, mut st: State, at: u32) fails { Unsupported } {
+    let p = b.g.place(id)
+    let v = if p.steps.is_empty() { x.clone() } else { replaced(mut wk, root_value(p, f, at)?, p.steps, 0, x, f, mut st, at)? }
+    match p.root {
+        .Local { local } => f.locals.insert(ix(local), v)
+        .Temp { temp: t } => f.temps.insert(ix(t), v)
+        .Arena { .. } => fail no(at, "regions are not modelled")
+    }
+}
+
+priv fn arg(mut w: World, mut wk: Walk, b: Body, a: blood.cfg.Arg, f: Frame, mut st: State, at: u32) -> Val fails { Unsupported } {
+    match a {
+        .Site { site } => look(mut w, mut wk, b, b.g.use_site(site).place, f, mut st, at)?
+        .Temp { temp: t } => temp(f, t, at)?
+    }
+}
+
+/// The place that argument `a` lends for changing, if it does.
+priv fn lent(b: Body, a: blood.cfg.Arg) -> Option<blood.cfg.PlaceId> {
+    if a is .Site { site } && b.g.use_site(site).how is .Mut { .Some(b.g.use_site(site).place) } else { .None }
+}
+
+/// Operands hold what their places held when the call began. That is wrong if one is lent for changing while another still
+/// looks at the same place, and Blood lets some of those through, so they are refused here. Numbers and bools are copied.
+priv fn apart(b: Body, args: Vec<blood.cfg.Arg>, vals: Vec<Val>, at: u32) fails { Unsupported } {
+    for i in 0..args.len() {
+        let .Some(p) = lent(b, args[i]) else { continue }
+        for j in 0..args.len() {
+            if i == j || vals[j].unit || is_num(vals[j]) || is_bool(vals[j]) || is_float(vals[j]) { continue }
+            let q: Option<blood.cfg.PlaceId> = match args[j] { .Site { site } => .Some(b.g.use_site(site).place), .Temp { temp: t } => b.looks.get_cloned(ix(t)) }
+            if q is .Some(place) && b.g.place(place).root == b.g.place(p).root { fail no(at, "a `mut` argument that another argument may read is not modelled") }
+        }
+    }
+}
+
+priv fn plain_enum(cx: Cx, kind: str) -> bool {
+    if !kind.starts_with("enum:") { return false }
+    let vs = cx.kinds.get_cloned(kind) ?? return false
+    for v in vs { if !v.fields.is_empty() { return false } }
+    true
+}
+
+/// Every way the bits-only work of a Pure operation can end. An operator or flag that isn't listed here is Unsupported.
+priv fn pure_op(mut w: World, mut wk: Walk, b: Body, scalar: blood.cfg.Scalar, args: Vec<Val>, traps: bool, ty: str, st: State, at: u32) -> Vec<(State, Val)> needs { std.sys.Fs, std.sys.Process } fails { Unsupported } {
+    let tag = bare(ty)
+    match scalar {
+        .Lit { bits } => {
+            if tag == "bool" { return [(st.clone(), boolean(bits != 0))] }
+            if tag == "()" { return [(st.clone(), nothing())] }
+            if tag == "f64" || tag == "f32" { return [(st.clone(), Val { kind: tag.clone() })] }
+            [(st.clone(), number(stored(bits, tag) ?? fail no(at, "a literal of this type is not modelled"), tag))]
+        }
+        .Text { value } => [(st.clone(), text("${value.len()}"))]
+        .Const { target: .Slot { slot } } => constant(mut w, mut wk, b, slot, ty, st, at)?
+        .Unary { op } => {
+            let v = args[0].clone()
+            match op {
+                .Not if is_bool(v) => [(st.clone(), Val { yes: v.no.clone(), no: v.yes.clone() })]
+                .Neg | .BitNot => arith(if op is .Neg { .Neg } else { .Not }, !traps, [v], mut wk.cx, st, at)?
+                _ => fail no(at, "this operator is not modelled")
+            }
+        }
+        .Binary { op } => {
+            if args.len() != 2 { fail no(at, "this operator is not modelled") }
+            let x = args[0].clone()
+            let y = args[1].clone()
+            let rule = operator(op) ?? fail no(at, "this operator is not modelled")
+            if !(op is .Eq | .Ne | .Lt | .Le | .Gt | .Ge) { return arith(rule, !traps, [x, y], mut wk.cx, st, at)? }
+            if traps { fail no(at, "a comparison that can trap is not modelled") }
+            if plain_enum(wk.cx, x.kind) && x.kind == y.kind { return [compare(rule, x.parts[0].val, y.parts[0].val, mut wk.cx, st, at)?] }
+            [compare(rule, x, y, mut wk.cx, st, at)?]
+        }
+        _ => fail no(at, "this operation is not modelled")
+    }
+}
+
+/// A constant was computed when the program was built, so nothing in it can trap any more. One that can't be followed is some
+/// value of its type.
+priv fn constant(mut w: World, mut wk: Walk, b: Body, slot: u16, tag: str, st: State, at: u32) -> Vec<(State, Val)> needs { std.sys.Fs, std.sys.Process } fails { Unsupported } {
+    let row = blood.row_at(b.env, blood.SlotPath { slots: [slot] }) ?? fail no(at, "a constant without a signature")
+    let key = blood.link.key_blank(b.env.lineages[row.to_u64()], .None)
+    let c: Option<Body> = try { Option<Body>.Some(body_of(mut w, key)?) } catch { Unsupported { .. } => Option<Body>.None }
+    if c is .Some(body) {
+        if tried(mut w, wk, body, Frame {}, st, true, at) is .Some(had) && had.ends.len() == 1 && had.ends[0].raised.is_none() {
+            let got = join(mut wk, move had)
+            return [(got[0].st.clone(), got[0].val.clone())]
+        }
+    }
+    let s = st.clone()
+    let v = fresh(mut wk.cx, mut s, tag, "")?
+    [(move s, move v)]
+}
+
+/// `n` of the same frame: copying one is most of the work here, so the last is `f` itself.
+priv fn copies(move f: Frame, n: u64) -> Vec<Frame> {
+    let out: Vec<Frame> = []
+    if n == 0 { return out }
+    for _ in 1..n { out.push(f.clone()) }
+    out.push(move f)
+    out
+}
+
+priv fn next_copy(mut fs: Vec<Frame>, at: u32) -> Frame fails { Unsupported } { taken(mut fs) ?? fail no(at, "bprove lost a path") }
+
+/// Every way operation `o` can go on.
+priv fn step(mut w: World, mut wk: Walk, b: Body, id: blood.cfg.OpId, move way: Way, at: u32) -> Vec<Way> needs { std.sys.Fs, std.sys.Process } fails { Unsupported } {
+    let Way { st, f, .. } = move way
+    match b.g.op(id) {
+        .Read { dst, site } => {
+            let u = b.g.use_site(site)
+            // A lent place has no value of its own: the call that takes it names the place again.
+            if u.how is .Mut { return [Way { st: move st, f: move f, raised: .None }] }
+            let v = look(mut w, mut wk, b, u.place, f, mut st, at)?
+            f.temps.insert(ix(dst), v)
+            [Way { st: move st, f: move f, raised: .None }]
+        }
+        .Fill { dst, src } => {
+            let v = temp(f, src, at)?
+            put(mut wk, b, dst, v, mut f, mut st, at)?
+            [Way { st: move st, f: move f, raised: .None }]
+        }
+        .Bind { local, site } => {
+            let u = b.g.use_site(site)
+            if u.how is .Mut { fail no(at, "a pattern that lends for changing is not modelled") }
+            let v = look(mut w, mut wk, b, u.place, f, mut st, at)?
+            f.locals.insert(ix(local), v)
+            [Way { st: move st, f: move f, raised: .None }]
+        }
+        .ScopeEnd { .. } | .SpliceMut { .. } => [Way { st: move st, f: move f, raised: .None }]
+        .Pure { dst, scalar, args, traps } => {
+            let vals: Vec<Val> = []
+            for a in args { vals.push(arg(mut w, mut wk, b, a, f, mut st, at)?) }
+            let tag = tagged(mut w, mut wk, b, b.g.temp_ty(dst))
+            let out: Vec<Way> = []
+            let had = pure_op(mut w, mut wk, b, scalar, vals, traps, tag, st, at)?
+            let fs = copies(move f, had.len())
+            for r in had {
+                let g = next_copy(mut fs, at)?
+                g.temps.insert(ix(dst), r.1.clone())
+                out.push(Way { st: r.0.clone(), f: move g, raised: .None })
+            }
+            out
+        }
+        .Make { dst, shape, parts } => {
+            let tag = bare(tag_of_ty(mut w, b, b.g.temp_ty(dst)))
+            let vals: Vec<Val> = []
+            for p in parts { vals.push(temp(f, p, at)?) }
+            f.temps.insert(ix(dst), made(w, shape, tag, vals, at)?)
+            [Way { st: move st, f: move f, raised: .None }]
+        }
+        .Intrinsic { dst, row, args, .. } => {
+            let rule = rule_of(row) ?? fail no(at, "${blood.Name.name(row)} is not modelled")
+            let vals: Vec<Val> = []
+            for a in args { vals.push(arg(mut w, mut wk, b, a, f, mut st, at)?) }
+            apart(b, args, vals, at)?
+            for k in 1..args.len() { if lent(b, args[k]).is_some() { fail no(at, "${blood.Name.name(row)} changes more than its first operand") } }
+            let tag = tagged(mut w, mut wk, b, b.g.temp_ty(dst))
+            let out: Vec<Way> = []
+            let had = operate(rule, vals, tag, mut wk.cx, st, at)?
+            let fs = copies(move f, had.len())
+            for r in had {
+                let g = next_copy(mut fs, at)?
+                let s = r.0.clone()
+                g.temps.insert(ix(dst), r.1.clone())
+                if !args.is_empty() && lent(b, args[0]) is .Some(p) { put(mut wk, b, p, r.2, mut g, mut s, at)? } else if !keeps_length(rule) { fail no(at, "${blood.Name.name(row)} changes a value without a place") }
+                out.push(Way { st: move s, f: move g, raised: .None })
+            }
+            out
+        }
+        .Call { dst, callee, args, type_args, evidence, conventions } => {
+            if conventions.len() != args.len() { fail no(at, "a call with hidden operands is not modelled") }
+            let key = target(b, callee, type_args, evidence, at)?
+            let vals: Vec<Val> = []
+            for i in 0..args.len() {
+                if conventions[i] is .Mut && lent(b, args[i]).is_none() { fail no(at, "this way to lend a value is not modelled") }
+                vals.push(arg(mut w, mut wk, b, args[i], f, mut st, at)?)
+            }
+            apart(b, args, vals, at)?
+            let out: Vec<Way> = []
+            let had = call_of(mut w, wk, key, vals, st, at)?
+            let ends = join(mut wk, move had)
+            let fs = copies(move f, ends.len())
+            for e in ends {
+                let g = next_copy(mut fs, at)?
+                let s = e.st.clone()
+                for i in 0..args.len() { if conventions[i] is .Mut && lent(b, args[i]) is .Some(p) { put(mut wk, b, p, e.left[i], mut g, mut s, at)? } }
+                if e.raised is .Some(r) { out.push(Way { st: move s, f: move g, raised: .Some((r, e.val.clone())) }); continue }
+                g.temps.insert(ix(dst), e.val.clone())
+                out.push(Way { st: move s, f: move g, raised: .None })
+            }
+            out
+        }
+        .Closure { .. } => fail no(at, "closures are not modelled")
+        .Assert { .. } | .Enter { .. } | .Leave { .. } => fail no(at, "this operation is not modelled")
+    }
+}
+
+/// A new struct, variant, tuple or list.
+priv fn made(w: World, shape: blood.cfg.Shape, tag: str, vals: Vec<Val>, at: u32) -> Val fails { Unsupported } {
+    match shape {
+        .Struct | .Tuple => {
+            if !tag.starts_with("struct:") { fail no(at, "making this type is not modelled") }
+            let vs = w.kinds.get_cloned(tag) ?? fail no(at, "making this type is not modelled")
+            if vs[0].fields.len() != vals.len() { fail no(at, "making this type is not modelled") }
+            Val { kind: tag.clone(), parts: [Bind { name: "$i", val: vals[i].clone() } for i in 0..vals.len()] }
+        }
+        .Enum { variant } => {
+            let vs = w.kinds.get_cloned(tag) ?? fail no(at, "making this type is not modelled")
+            if variant.to_u64() >= vs.len() || vs[variant.to_u64()].fields.len() != vals.len() { fail no(at, "making this type is not modelled") }
+            let parts: Vec<Bind> = [Bind { name: "#tag", val: number("$variant", "u64") }]
+            for i in 0..vals.len() { parts.push(Bind { name: "$variant.$i", val: vals[i].clone() }) }
+            Val { kind: tag.clone(), parts: move parts }
+        }
+        .Array => {
+            let n = "${vals.len()}"
+            if tag.starts_with("list:") { return sized(tag, n) }
+            // A Vec from a list literal.
+            if !tag.starts_with("struct:std.Vec<") { fail no(at, "making this type is not modelled") }
+            let vs = w.kinds.get_cloned(tag) ?? fail no(at, "making this type is not modelled")
+            Val { kind: tag.clone(), parts: [Bind { name: "0", val: sized(vs[0].fields[0].1, n) }] }
+        }
+        .Repeat => {
+            if !tag.starts_with("list:") || list_parts(tag).0.is_empty() { fail no(at, "this way to fill a list is not modelled") }
+            sized(tag, list_parts(tag).0)
+        }
+    }
+}
+
+/// A call, on a Walk of its own. A function that states `ensures`, or that is being followed already, counts for what its
+/// contract says: its `requires` are owed here, its result is any value that meets its `ensures`, and its own proof must hold.
+/// Any other function is followed; where that can't be done, all of it but its `requires` is unknown and its own proof must hold.
+priv fn call_of(mut w: World, wk: Walk, key: blood.link.CanonInstKey, args: Vec<Val>, st: State, at: u32) -> Walk needs { std.sys.Fs, std.sys.Process } fails { Unsupported } {
+    let b = body_of(mut w, key)?
+    if args.len() != b.g.header.param_count.to_u64() { fail no(at, "a call with hidden operands is not modelled") }
+    let f = Frame {}
+    for i in 0..args.len() { f.locals.insert(i, args[i].clone()) }
+    if b.post.is_none() && !wk.stack.contains(b.id) && wk.stack.len() < 24 {
+        if tried(mut w, wk, b, f, st, wk.cx.assume, at) is .Some(had) {
+            if !had.cx.inlined.contains(b.id) { had.cx.inlined.push(b.id.clone()) }
+            return had
+        }
+    }
+    by_contract(mut w, wk, b, f, st, at)?
+}
+
+priv fn by_contract(mut w: World, wk: Walk, b: Body, f: Frame, st: State, at: u32) -> Walk needs { std.sys.Fs, std.sys.Process } fails { Unsupported } {
+    let owing = Spot { before: .Owed, part: .None, base: wk.cx.assume, site: at, turns: [], seen: [] }
+    let all = alone(mut w, wk, b, ix(b.g.entry), 0, st, f, owing)?
+    all.cx.calls.push(b.id.clone())
+    let stops = all.stops.clone()
+    all.stops = []
+    for m in stops {
+        all.stopped -= 1
+        all.open += 1
+        let s = m.0.clone()
+        let g = m.1.clone()
+        g.temps = Map.new()
+        let left: Vec<Val> = []
+        for i in 0..b.g.header.param_count.to_u64() {
+            let l = b.g.local_at(i)
+            // What the body did to a parameter it may change is unknown, however it ends.
+            let now = if l.binder is .View && !b.changed.contains(i) { f.locals.get_cloned(i) ?? fail no(at, "a parameter with no known value") } else {
+                let tag = tagged(mut w, mut all, b, l.ty)
+                fresh(mut all.cx, mut s, tag, "")?
+            }
+            g.locals.insert(i, now.clone())
+            left.push(move now)
+        }
+        for r in 0..b.g.header.fails.len() {
+            let e = s.clone()
+            let row = blood.row_at(b.env, b.g.header.fails[r]) ?? fail no(at, "an error without a type")
+            let tag = nominal(mut w, b.env, row, [])
+            all.cx.kinds = w.kinds.clone()
+            // Whether it fails is up to the callee, so nothing on this path is fixed by the inputs.
+            let _ = maybe(mut all.cx, mut e)?
+            let v = fresh(mut all.cx, mut e, tag, "")?
+            fork(mut all, 2)
+            ends_with(mut all, End { st: move e, val: move v, raised: .Some(r + 1), left: left.clone() })
+        }
+        if b.g.type_node(b.g.header.ret) is .Some(.Never) { covered(mut all); continue }
+        let tag = tagged(mut w, mut all, b, b.g.header.ret)
+        let v = fresh(mut all.cx, mut s, tag, "")?
+        let .Some((block, from, local)) = b.post else {
+            ends_with(mut all, End { st: move s, val: move v, raised: .None, left: move left })
+            continue
+        }
+        g.locals.insert(local, v)
+        let then = Spot { before: .No, part: .None, base: true, site: at, turns: [], seen: [] }
+        let had = alone(mut w, all, b, block, from, s, g, then)?
+        for e in join(mut all, move had) { ends_with(mut all, e) }
+    }
+    settled(mut w, all, b)?
+    all
+}
+
+/// Over the edge to block `to`: into a loop, once more to its start, out of it, or just on.
+priv fn go(mut w: World, mut wk: Walk, b: Body, to: u64, st: State, f: Frame, spot0: Spot) needs { std.sys.Fs, std.sys.Process } fails { Unsupported } {
+    let spot = spot0.clone()
+    if spot.before != .No && !b.pre.contains(to) {
+        if spot.before == .Owed { wk.stops.push((st.clone(), f.clone())); wk.stopped += 1; wk.open -= 1; return }
+        spot.before = .No
+        wk.cx.starts.push(goal("", 0, st))
+    }
+    if spot.part == .Test || spot.part == .Any {
+        let turn = spot.turns[spot.turns.len() - 1].clone()
+        let l = b.loops.get_cloned(turn.head) ?? fail no(0, "a loop that is not known")
+        if l.open.contains(to) && to != turn.head { block_from(mut w, mut wk, b, to, 0, st, f, spot)?; return }
+        if spot.part == .Any {
+            // Out of the loop from here is a path that `Test` follows.
+            if !l.blocks.contains(to) { covered(mut wk); return }
+            spot.part = .Round
+            spot.turns[spot.turns.len() - 1].before = spot.seen.clone()
+            spot.seen = []
+        } else if l.blocks.contains(to) {
+            // `Any` goes on from here for every such state.
+            if turn.second { shrinks(mut wk, turn, spot.seen, st) }
+            covered(mut wk)
+            return
+        } else { spot.part = .Round }
+    }
+    while spot.turns.len() > 0 {
+        let turn = spot.turns[spot.turns.len() - 1].clone()
+        let l = b.loops.get_cloned(turn.head) ?? fail no(0, "a loop that is not known")
+        if !l.blocks.contains(to) { let _ = taken(mut spot.turns); continue }
+        if turn.head != to { break }
+        spot.part = .Test
+        spot.seen = []
+        spot.turns[spot.turns.len() - 1].second = true
+        block_from(mut w, mut wk, b, to, 0, st, f, spot)?
+        return
+    }
+    if spot.turns.is_empty() { spot.part = .None }
+    let .Some(l) = b.loops.get_cloned(to) else { block_from(mut w, mut wk, b, to, 0, st, f, spot)?; return }
+    let slot = wk.loops.len()
+    let head = b.g.block(blood.Ordinal.of(to))
+    let at = if spot.site != 0 { spot.site } else { line_of(b, head.term_span) }
+    let was = quiet(spot)
+    wk.loops.push(Rounds { at, again: false, ways: [], known: l.ends || was })
+    let g = f.clone()
+    for r in l.inner {
+        // A round sets these before it reads them.
+        for k in f.temps.keys_view() { if r == "t$k" { let _ = g.temps.remove(k) } }
+        for k in f.locals.keys_view() { if r == "l$k" { let _ = g.locals.remove(k) } }
+    }
+    let once = spot.clone()
+    once.turns.push(Turn { head: to, slot, before: [], second: false })
+    once.part = .Test
+    once.seen = []
+    fork(mut wk, 2)
+    block_from(mut w, mut wk, b, to, 0, st, g, once)?
+    let s = st.clone()
+    let h = g.clone()
+    for p in l.writes {
+        let place = b.g.place(p)
+        let known = match place.root { .Local { local } => g.locals.contains(ix(local)), .Temp { temp: t } => g.temps.contains(ix(t)), .Arena { .. } => false }
+        if !known { continue }
+        let tag = tagged(mut w, mut wk, b, place.ty)
+        let v = fresh(mut wk.cx, mut s, tag, "")?
+        put(mut wk, b, p, v, mut h, mut s, at)?
+    }
+    for k in l.up {
+        // Every value it had since the loop began came from adding to an earlier one.
+        if g.locals.get_cloned(k) is .Some(x) && h.locals.get_cloned(k) is .Some(y) && is_num(x) && is_num(y) { s.hyps.push("${x.num} ≤ ${y.num}") }
+    }
+    once.part = .Any
+    block_from(mut w, mut wk, b, to, 0, s, h, once)?
+}
+
+/// Note what must hold for the distances in the loop's opening to have shrunk since the round before.
+priv fn shrinks(mut wk: Walk, turn: Turn, seen: Vec<(u64, str, str)>, st: State) {
+    let r = wk.loops[turn.slot].clone()
+    if r.known { return }
+    if !r.again {
+        r.again = true
+        for x in turn.before { for up in [true, false] { r.ways.push(Measure { op: x.0, up, goals: [], usable: true }) } }
+    }
+    for k in 0..r.ways.len() {
+        let was: Option<(str, str)> = .None
+        let now: Option<(str, str)> = .None
+        for x in turn.before { if x.0 == r.ways[k].op { was = .Some((x.1.clone(), x.2.clone())) } }
+        for x in seen { if x.0 == r.ways[k].op { now = .Some((x.1.clone(), x.2.clone())) } }
+        let .Some(p) = was else { r.ways[k].usable = false; continue }
+        let .Some(q) = now else { r.ways[k].usable = false; continue }
+        // big - small must be less than a round ago, and never below zero.
+        let (big0, small0) = if r.ways[k].up { (p.1.clone(), p.0.clone()) } else { (p.0.clone(), p.1.clone()) }
+        let (big1, small1) = if r.ways[k].up { (q.1.clone(), q.0.clone()) } else { (q.0.clone(), q.1.clone()) }
+        r.ways[k].goals.push(goal("", r.at, with_one(st, "($big0 + $small1) ≤ ($big1 + $small0)")))
+        r.ways[k].goals.push(goal("", r.at, with_one(st, "$big1 < $small1")))
+    }
+    wk.loops[turn.slot] = move r
+}
+
+/// Follow block `at` from its operation `from` on.
+priv fn block_from(mut w: World, mut wk: Walk, b: Body, at: u64, from: u64, st0: State, f0: Frame, spot0: Spot) needs { std.sys.Fs, std.sys.Process } fails { Unsupported } {
+    let spot = spot0.clone()
+    w.blocks += 1
+    if w.blocks > MAX_BLOCKS || wk.ends.len() > MAX_ENDS { fail no(0, "too many paths") }
+    let blk = b.g.block(blood.Ordinal.of(at))
+    if !blk.params.is_empty() { fail no(0, "a join by block parameter is not modelled") }
+    let hush = quiet(spot)
+    let ways: Vec<Way> = [Way { st: st0.clone(), f: f0.clone(), raised: .None }]
+    for k in from..blk.ops.len() {
+        let line = if spot.site != 0 { spot.site } else { line_of(b, b.g.op_span(blk.ops[k])) }
+        let next: Vec<Way> = []
+        for way in move ways {
+            if way.raised.is_some() { fail no(line, "a failure in the middle of a block is not modelled") }
+            wk.cx.assume = hush
+            let on = step(mut w, mut wk, b, blk.ops[k], move way, line)?
+            // Only a call can leave no way on, and `join` counted its ways.
+            if !(b.g.op(blk.ops[k]) is .Call { .. }) {
+                if on.is_empty() { fail no(line, "an operation without an outcome") }
+                fork(mut wk, on.len())
+            }
+            for n in move on { next.push(move n) }
+        }
+        ways = move next
+        if ways.len() > MAX_ENDS { fail no(line, "too many paths") }
+        // One entry per comparison, wherever the loop's opening makes it: that is what a round can bring closer.
+        if (spot.part == .Test || spot.part == .Any) && ways.len() == 1 && b.g.op(blk.ops[k]) is .Pure { scalar: .Binary { op }, args, .. } && op is .Lt | .Le | .Gt | .Ge | .Ne {
+            if args[0] is .Temp { temp: x } && args[1] is .Temp { temp: y } && ways[0].f.temps.get_cloned(ix(x)) is .Some(p) && ways[0].f.temps.get_cloned(ix(y)) is .Some(q) && is_num(p) && is_num(q) {
+                spot.seen.push((ix(blk.ops[k]), p.num.clone(), q.num.clone()))
+            }
+        }
+    }
+    wk.cx.assume = hush
+    let line = if spot.site != 0 { spot.site } else { line_of(b, blk.term_span) }
+    for way in move ways {
+        let Way { st, f, raised } = move way
+        if raised.is_some() && !(blk.term is .Fallible { .. }) { fail no(line, "a failure that nothing takes is not modelled") }
+        match blk.term {
+            .Goto { to } => go(mut w, mut wk, b, ix(to), st, f, spot)?
+            .Branch { cond, yes, no: other } => {
+                let c = temp(f, cond, line)?
+                if !is_bool(c) || (c.yes.is_empty() && c.no.is_empty()) { fail no(line, "expected a bool here") }
+                fork(mut wk, c.yes.len() + c.no.len())
+                for h in c.yes { go(mut w, mut wk, b, ix(yes), with_all(st, h), f, spot)? }
+                for h in c.no { go(mut w, mut wk, b, ix(other), with_all(st, h), f, spot)? }
+            }
+            .Switch { on, arms, default } => {
+                let v = temp(f, on, line)?
+                let rest: Option<blood.cfg.BlockId> = default
+                let all = cases(w, v, [a.tag for a in arms], line)?
+                if all.is_empty() { fail no(line, "a switch without an outcome") }
+                fork(mut wk, all.len())
+                for c in all {
+                    let goes: Option<blood.cfg.BlockId> = rest
+                    if c.1 is .Some(tag) { for a in arms { if a.tag == tag { goes = .Some(a.to) } } }
+                    if goes is .Some(to) { go(mut w, mut wk, b, ix(to), with_all(st, c.0), f, spot)? }
+                    else { owes(mut wk, hush, goal("`match` covers every case", line, with_all(st, c.0))) }
+                }
+            }
+            .Fallible { ok, failures, interrupt } => {
+                if interrupt.is_some() { fail no(line, "a call that can be interrupted is not modelled") }
+                let .Some(r) = raised else { go(mut w, mut wk, b, ix(ok), st, f, spot)?; continue }
+                let goes: Option<blood.cfg.BlockId> = .None
+                for c in failures { if ix(c.row) == r.0 { f.temps.insert(ix(c.error), r.1.clone()); goes = .Some(c.to) } }
+                let .Some(to) = goes else { fail no(line, "a failure that nothing takes is not modelled") }
+                go(mut w, mut wk, b, ix(to), st, f, spot)?
+            }
+            .Return { value } => {
+                if spot.before != .No { fail no(line, "a `requires` that ends the function is not modelled") }
+                ends_with(mut wk, End { st: st.clone(), val: temp(f, value, line)?, raised: .None, left: left_of(b, f, line)? })
+            }
+            .Raise { row, value, .. } => ends_with(mut wk, End { st: st.clone(), val: temp(f, value, line)?, raised: .Some(ix(row)), left: left_of(b, f, line)? })
+            .Trap { kind } => {
+                let what = match kind {
+                    .RequiresViolation => "`requires` of ${b.name} holds at this call"
+                    .EnsuresViolation => "`ensures` holds"
+                    .AssertionFailed => if spot.part == .Test { "loop `assert` holds on the ${if spot.turns[spot.turns.len() - 1].second { "next" } else { "first" }} round" } else { "`assert` holds" }
+                    other => "no ${compiler.trap_name(other)}"
+                }
+                if spot.site != 0 && !(kind is .RequiresViolation) { what.push(" in ${b.name}") }
+                owes(mut wk, hush, goal(what, line, st))
+            }
+            .Unreachable => owes(mut wk, hush, goal("this point is never reached", line, st))
+            _ => fail no(line, "this way to leave a block is not modelled")
+        }
+    }
+}
+
+priv fn left_of(b: Body, f: Frame, at: u32) -> Vec<Val> fails { Unsupported } {
+    let out: Vec<Val> = []
+    for i in 0..b.g.header.param_count.to_u64() {
+        // Only a `mut` parameter is still the caller's.
+        out.push(if b.g.local_at(i).binder is .Mut { f.locals.get_cloned(i) ?? fail no(at, "a parameter with no known value") } else { nothing() })
+    }
+    out
+}
+
+/// The ways to meet a switch on `v`: what holds, and the tag it takes, None for the default.
+priv fn cases(w: World, v: Val, tags: Vec<u64>, at: u32) -> Vec<(Vec<str>, Option<u64>)> fails { Unsupported } {
+    let out: Vec<(Vec<str>, Option<u64>)> = []
+    if is_bool(v) {
+        for h in v.yes { out.push((h.clone(), .Some(1))) }
+        for h in v.no { out.push((h.clone(), .Some(0))) }
+        return out
+    }
+    if v.kind.starts_with("enum:") {
+        let vs = w.kinds.get_cloned(v.kind) ?? fail no(at, "a switch on this type is not modelled")
+        let t = v.parts[0].val.num.clone()
+        for k in 0..vs.len() {
+            // A tag made on this path is a literal, so only one arm is left.
+            if t.byte(0) != 'v' && t != "$k" { continue }
+            out.push(([same(t, "$k")], .Some(k)))
+        }
+        return out
+    }
+    if !is_num(v) { fail no(at, "a switch on this type is not modelled") }
+    let half = shift_of(v.ty)
+    let all: Vec<str> = []
+    for t in tags {
+        let k = stored(t, v.ty) ?? fail no(at, "a switch on this type is not modelled")
+        out.push(([same(v.num, k)], .Some(t)))
+        all.push(k)
+    }
+    if !half.is_empty() && all.len() > 1 { fail no(at, "a switch on a signed number is not modelled") }
+    // Between each two tags, and outside all of them.
+    let order = tags.clone()
+    order.sort()
+    let low = ""
+    for t in order {
+        let k = stored(t, v.ty) ?? ""
+        out.push((if low.is_empty() { ["${v.num} < $k"] } else { ["$low < ${v.num}", "${v.num} < $k"] }, .None))
+        low = move k
+    }
+    out.push((if low.is_empty() { [] } else { ["$low < ${v.num}"] }, .None))
+    out
+}
+
+/// Everything that must be proved about the function `key` names. `names` are its parameters, for showing an input.
+fn goals_about(mut w: World, key: blood.link.CanonInstKey, names: Vec<str>) -> Cx needs { std.sys.Fs, std.sys.Process } fails { Unsupported } {
+    let b = body_of(mut w, key)?
+    let wk = Walk { cx: Cx { inputs: true } }
+    let st = State {}
+    let f = Frame {}
+    for i in 0..b.g.header.param_count.to_u64() {
+        let tag = tagged(mut w, mut wk, b, b.g.local_at(i).ty)
+        f.locals.insert(i, fresh(mut wk.cx, mut st, tag, names.get(i) ?? "argument ${i + 1}")?)
+    }
+    wk.cx.inputs = false
+    w.blocks = 0
+    w.lost = false
+    let had = alone(mut w, wk, b, ix(b.g.entry), 0, st, f, Spot { before: .Own, part: .None, base: false, site: 0, turns: [], seen: [] })?
+    if w.lost { fail no(0, "bprove lost a path") }
+    let _ = join(mut wk, move had)
+    for r in wk.loops {
+        if !r.again || r.known { continue }
+        wk.cx.finishes.push(Finish { at: r.at, options: [m.goals.clone() for m in r.ways if m.usable] })
+    }
+    wk.cx.clone()
+}
