@@ -84,10 +84,10 @@ test "only what a call or constant collected is added to its caller" {
 }
 
 test "only the released builds of Blood are known" {
-    let said = "{\"ok\":true,\"version\":\"${blood.BLOOD_VERSION}\",\"compiler\":\"${BUILDS[0]}\",\"store_vintage\":\"${blood.Hash.hex(blood.drive_core.store_vintage())}\"}"
-    assert known_build(said) && known_build(said.replace(BUILDS[0], BUILDS[1])) && known_build(said.replace(":", ": "))
-    assert !known_build(said.replace(BUILDS[0], "0${BUILDS[0]}")) && !known_build(said.replace(blood.BLOOD_VERSION, "0.0.24"))
-    assert !known_build(said.replace("vintage\":\"", "vintage\":\"0")) && !known_build("")
+    let said = "{\"ok\":true,\"version\":\"${blood.BLOOD_VERSION}\",\"compiler\":\"\",\"store_vintage\":\"${blood.Hash.hex(blood.drive_core.store_vintage())}\"}"
+    assert known_build(said, BUILDS[0]) && known_build(said, BUILDS[1]) && known_build(said.replace(":", ": "), BUILDS[0])
+    assert !known_build(said, "") && !known_build(said, "0${BUILDS[0]}") && !known_build(said.replace(blood.BLOOD_VERSION, "0.0.24"), BUILDS[0])
+    assert !known_build(said.replace("vintage\":\"", "vintage\":\"0"), BUILDS[0]) && !known_build("", BUILDS[0])
 }
 
 fn parsed(said: str, fact: str) -> bool { holds(fact, suggested(said)) catch { std.Malformed { .. } => false, } }

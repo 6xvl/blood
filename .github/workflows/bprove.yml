@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 env:
-  BLOOD: 0.0.23
+  BLOOD: 0.0.25
   RATTLE: 3237c1496bb7566637d2bacf51c67d8c984d4e56
   # The original doesn't build on Windows. This is the Rattle Foundation's port of it, v0.1.0-preview.3.
   RATTLE_WINDOWS: 5e4eded2ac5599c3f13a62d70219694c4853e85e

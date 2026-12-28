@@ -48,26 +48,27 @@ fn taken<T>(mut v: Vec<T>) -> Option<T> { try { .Some(v.pop()?) } catch { std.No
 
 fn ix<I: blood.Ordinal>(id: I) -> u64 { blood.Ordinal.index(id) }
 
-/// The builds of Blood this program is tested with, by what `blood --json --version` calls `compiler`, the hash of the
-/// program itself: release 0.0.23 for Linux and for Windows. A new version of Blood needs a new look at `ops.blood`.
+/// The builds of Blood this program is tested with, by the SHA-256 of the program file:
+/// release 0.0.25 for Linux and for Windows. A new version of Blood needs a new look at `ops.blood`.
 pub const BUILDS: [str; 2] = [
-    "304e45c17970d7fe438f25f2668b03057447f45fb0fcbbce49c83eeae045dd54",
-    "5451f8f8c3091c223bfcade58919585873b88427be85f3407264cf80f7e94673",
+    "1b4f8035447afe307ce1c48239579948ddab8b0014e09f44661e7eafd63192de",
+    "14ed48d623421642edd0cbd16265f00714286f0c1ad4c347a70a129a9a9b8973",
 ]
 
 /// Refuses to go on with any other Blood: it must be one of `BUILDS`, of the version whose checker is built into this program,
 /// and write what it learns in the same format.
-fn pinned(blood_exe: str) needs { std.sys.Process } fails { NoLoad, std.sys.IoError } {
+fn pinned(blood_exe: str) needs { std.sys.Fs, std.sys.Process } fails { NoLoad, std.sys.IoError } {
     let ask = std.sys.command(blood_exe)
     ask.args = ["--json", "--version"]
     let told = std.sys.Process.run_status(ask)?
-    if !(told.status is .Code { code: 0 }) || !known_build(told.stdout) { fail NoLoad { why: "bprove needs the released Blood ${blood.BLOOD_VERSION} it was built and tested with, and `blood` is another one: ${told.stdout.trim()}" } }
+    let file = std.enc.hex_str(std.crypto.sha256(std.sys.Fs.read(blood_exe)?))
+    if !(told.status is .Code { code: 0 }) || !known_build(told.stdout, file) { fail NoLoad { why: "bprove needs the released Blood ${blood.BLOOD_VERSION} it was built and tested with, and `blood` is another one: ${told.stdout.trim()}" } }
 }
 
-pub fn known_build(said: str) -> bool {
+pub fn known_build(said: str, file: str) -> bool {
     let flat = said.replace(" ", "")
     let mine = flat.contains("\"version\":\"${blood.BLOOD_VERSION}\"") && flat.contains("\"store_vintage\":\"${blood.Hash.hex(blood.drive_core.store_vintage())}\"")
-    for b in BUILDS { if mine && flat.contains("\"compiler\":\"$b\"") { return true } }
+    for b in BUILDS { if mine && file == b { return true } }
     false
 }
 
@@ -117,7 +118,7 @@ fn load(root: str, store: str, db: str) -> World needs { std.os.Libc, std.sys.Fs
         }
         let blood.drive.Qv2Prepared { pin, request, sites, .. } = move ready
         // The whole package is checked here, as `blood check` does, and kept in this private store.
-        if pin.accept(request)? is .None { fail NoLoad { why: "Blood refuses this package" } }
+        if pin.accept(request, { _step => .None })? is .None { fail NoLoad { why: "Blood refuses this package" } }
         request.scope = .Roots([blood.query.member_product(i, .Check) for i in own])
         let cs = blood.query.QuerySession.inspect(blood.query.QuerySession.open("$db/k2")?, request)?
         if !cs.is_clean() { fail NoLoad { why: "Blood refuses this package" } }
