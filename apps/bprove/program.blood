@@ -49,10 +49,10 @@ fn taken<T>(mut v: Vec<T>) -> Option<T> { try { .Some(v.pop()?) } catch { std.No
 fn ix<I: blood.Ordinal>(id: I) -> u64 { blood.Ordinal.index(id) }
 
 /// The builds of Blood this program is tested with, by the SHA-256 of the program file:
-/// release 0.0.25 for Linux and for Windows. A new version of Blood needs a new look at `ops.blood`.
+/// release 0.0.26 for Linux and for Windows. A new version of Blood needs a new look at `ops.blood`.
 pub const BUILDS: [str; 2] = [
-    "1b4f8035447afe307ce1c48239579948ddab8b0014e09f44661e7eafd63192de",
-    "14ed48d623421642edd0cbd16265f00714286f0c1ad4c347a70a129a9a9b8973",
+    "f6f1c44da629d35f7fc79dfb3fe16bbc4ed8aaeaba0877659229b579e2413f40",
+    "580804f535ec219689eb722b37f3d7e0c6d2265040b2dc7744290341782568a4",
 ]
 
 /// Refuses to go on with any other Blood: it must be one of `BUILDS`, of the version whose checker is built into this program,
@@ -116,11 +116,16 @@ fn load(root: str, store: str, db: str) -> World needs { std.os.Libc, std.sys.Fs
             names.insert(e.id, e.name.clone())
             if !(!store.is_empty() && e.id.hi == blood.query.LIBRARY_WRITER) { own.push(e.id) }
         }
-        let blood.drive.Qv2Prepared { pin, request, sites, .. } = move ready
+        let pin = move ready.pin
+        let request = move ready.request
+        let sites = move ready.sites
         // The whole package is checked here, as `blood check` does, and kept in this private store.
         if pin.accept(request, { _step => .None })? is .None { fail NoLoad { why: "Blood refuses this package" } }
         request.scope = .Roots([blood.query.member_product(i, .Check) for i in own])
-        let cs = blood.query.QuerySession.inspect(blood.query.QuerySession.open("$db/k2")?, request)?
+        // The store may only point at the installed library, so it is told where that is, and all of it is verified: `.Audit`.
+        let shared = lib.dir != "" && !lib.local_std_candidate && !lib.key.is_zero()
+        let backing = blood.store_v2.StdBacking.new(if shared { .Some(blood.drive.std_bundle(lib.dir, lib.key)) } else { .None }, .Audit)
+        let cs = blood.query.QuerySession.inspect(blood.query.QuerySession.open("$db/k2", backing)?, request)?
         if !cs.is_clean() { fail NoLoad { why: "Blood refuses this package" } }
         World { cs: move cs, sites: move sites, request: move request, ready: move own, ids: move ids, names: move names }
     } catch {

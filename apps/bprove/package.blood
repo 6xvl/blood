@@ -3,6 +3,6 @@ Package {
     name: "bprove"
     src: "."
     entry: "bprove.main"
-    deps: [Dep { name: "blood", caps: [.Net] }]
+    deps: [Dep { name: "blood", caps: [.Net] }, Dep { name: "blood_core" }]
     ffi: Ffi { symbols: ["bprove_*"] }
 }

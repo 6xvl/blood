@@ -29,7 +29,7 @@ checker of Rattle, must prove each theorem. A function counts as proved only whe
 
 ## Use
 
-You need the released Blood 0.0.25 for Linux or Windows (bprove refuses any other build), and AnTT built from Rattle commit `3237c14` (`cd antt && cargo build --release --bin antt`). `ANTT_HOME`
+You need the released Blood 0.0.26 for Linux or Windows (bprove refuses any other build), and AnTT built from Rattle commit `3237c14` (`cd antt && cargo build --release --bin antt`). `ANTT_HOME`
 names that `antt` folder. That commit does not build on Windows. There, build the same folder of the
 [Rattle Foundation's port](https://github.com/rattle-foundation/rattle) at commit `5e4eded` (v0.1.0-preview.3) instead, in a
 "x64 Native Tools" prompt. Clone it with `git clone -c core.symlinks=true` and Developer Mode on, since part of its library is

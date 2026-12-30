@@ -15,7 +15,7 @@ fn strb() -> u64 ensures { r => r == 4 } { "a$$b".len() }
 fn leak() -> bool ensures { r => r } {
     let x: u64 = 1
     let o: Option<u64> = .Some(9)
-    { o is .Some(x) } && x == 9
+    { o is .Some(x) } && x == 1 // the braces are only parentheses here since Blood 0.0.26: this `x` is the 9
 }
 
 fn twice() -> u64 ensures { r => r >= 2 } {
